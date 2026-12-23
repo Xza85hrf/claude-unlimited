@@ -80,6 +80,11 @@ class Profile:
     # (a local model server) this is how "always this model, exactly" is said.
     force_model: Optional[str] = None
     monthly_budget_cap: Optional[float] = None  # api kind only, optional
+    # api kind only, optional: a URL on the model server behind base_url that
+    # answers 2xx while it is up. Read while the user is active, with no
+    # credential; failing reads cool the Profile down while another can
+    # serve, and a passing one lifts that cooldown (Gateway.record_health).
+    health_url: Optional[str] = None
     token_threshold: Optional[int] = None  # api kind only, optional: lifetime cumulative tokens at which Rotation stops picking this Profile. The api-kind analogue of switch_threshold, since an API key has no session-percentage window to measure against.
     tag_color: Optional[str] = None  # cosmetic only
     account_uuid: Optional[str] = None  # oauth kind only: the account identity Anthropic expects in the request body
@@ -293,6 +298,7 @@ def load_pool() -> Pool:
             default_model=p.get("default_model"),
             force_model=p.get("force_model"),
             monthly_budget_cap=p.get("monthly_budget_cap"),
+            health_url=p.get("health_url") if isinstance(p.get("health_url"), str) and p["health_url"].strip() else None,
             token_threshold=p.get("token_threshold"),
             tag_color=p.get("tag_color"),
             account_uuid=p.get("account_uuid"),

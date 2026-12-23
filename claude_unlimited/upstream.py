@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import socket
+import threading
 from dataclasses import dataclass
 from typing import Iterator
 from urllib.parse import urlsplit
@@ -110,3 +111,50 @@ def send(req: UpstreamRequest, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Upst
         body_chunks=_chunks(),
         connection=conn,
     )
+
+
+# A health read is a status page, not a model call: a server that takes
+# longer than this to say it is up is not one to route to right now.
+HEALTH_TIMEOUT_SECONDS = 5.0
+
+
+def check_health(url: str, timeout: float = HEALTH_TIMEOUT_SECONDS) -> tuple[bool, str]:
+    """GET an api Profile's health_url, with no credential and no redirect
+    followed. (True, "HTTP 200") for any 2xx answer, else (False, what went
+    wrong). The body is not read. Never raises.
+
+    A socket timeout bounds one step (an address tried, a line of the
+    answer), not their sum, so the read runs on its own thread and is given
+    up after `timeout` whatever step it has reached."""
+    outcome: list = []
+    opened: list = []
+
+    def read() -> None:
+        try:
+            parts = urlsplit(url)
+            conn = open_connection(parts.scheme, parts.hostname, parts.port, timeout)
+            opened.append(conn)
+            try:
+                path = parts.path or "/"
+                if parts.query:
+                    path = f"{path}?{parts.query}"
+                conn.request("GET", path)
+                status = conn.getresponse().status
+            finally:
+                conn.close()
+            outcome.append((200 <= status < 300, f"HTTP {status}"))
+        except Exception as exc:  # noqa: BLE001 - any failure is a failed read
+            outcome.append((False, f"{type(exc).__name__}: {exc}"[:200]))
+
+    reader = threading.Thread(target=read, daemon=True, name="health-check")
+    reader.start()
+    reader.join(timeout)
+    if outcome:
+        return outcome[0]
+    sock = opened[0].sock if opened else None
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)  # ends a reader still being fed
+        except OSError:
+            pass
+    return False, f"no answer within {timeout:g} s"

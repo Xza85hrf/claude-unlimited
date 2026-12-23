@@ -268,6 +268,8 @@
   "modal.detail.token_threshold_label": "Buget de tokeni",
   "modal.detail.token_threshold_sub": "Rotește departe de acest profil când utilizarea cumulată atinge acest număr de tokeni — lasă gol pentru fără limită",
   "modal.detail.token_threshold_placeholder": "Fără limită",
+  "modal.detail.health_url_label": "URL pentru verificarea stării (opțional)",
+  "modal.detail.health_url_help": "Un URL de pe serverul tău de modele care răspunde cu 2xx cât timp funcționează. Cât timp ești activ, este citit la fiecare 30 de secunde, fără cheia ta API; două citiri eșuate la rând scot profilul din rotație până când o citire reușește din nou, cât timp un alt profil poate prelua cererile.",
   "modal.detail.remove_label": "Elimină acest profil",
   "modal.detail.save": "Salvează modificările",
   "modal.confirm.hint": "Scrie numele profilului pentru a confirma",

@@ -268,6 +268,8 @@
   "modal.detail.token_threshold_label": "Token budget",
   "modal.detail.token_threshold_sub": "Rotate away once lifetime usage reaches this many tokens — leave blank for no limit",
   "modal.detail.token_threshold_placeholder": "No limit",
+  "modal.detail.health_url_label": "Health check URL (optional)",
+  "modal.detail.health_url_help": "A URL on your model server that answers 2xx while it is up. While you are active it is read every 30 seconds, without your API key; two failed reads in a row take the profile out of rotation until a read passes again, as long as another profile can serve.",
   "modal.detail.remove_label": "Remove this profile",
   "modal.detail.save": "Save changes",
   "modal.confirm.hint": "Type the profile name to confirm",

@@ -154,5 +154,8 @@ injected, so the suite runs offline and cannot spend someone's quota.
   is still unknown, at most once per 24 hours per account (the attempt time is
   stored, so a failure waits too), only while the user is active, never for
   disabled or auth-invalid accounts, and never for Codex, Grok or API-key
-  accounts. It fills in the Pro/Max/Ultra badge and nothing else. Nothing else
+  accounts. It fills in the Pro/Max/Ultra badge and nothing else. One more
+  kind exists only when the user sets it: an api Profile's `health_url`, read
+  with a plain GET every usage tick while the user is active, with no
+  credential and no redirect followed (`upstream.check_health`). Nothing else
   polls a provider, and API-key accounts (Gemini included) are never polled.

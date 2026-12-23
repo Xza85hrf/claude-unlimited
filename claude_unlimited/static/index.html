@@ -2951,6 +2951,11 @@
           <div class="field-label" data-i18n="modal.add_profile.budget_label">Monthly budget cap</div>
           <input class="text-input mono" id="pd_budget_input" placeholder="$50.00">
         </div>
+        <div class="field-group">
+          <div class="field-label" data-i18n="modal.detail.health_url_label">Health check URL (optional)</div>
+          <input class="text-input mono" id="pd_health_url_input" type="text" spellcheck="false" placeholder="http://localhost:8000/health">
+          <div class="field-help" data-i18n="modal.detail.health_url_help">A URL on your model server that answers 2xx while it is up. While you are active it is read every 30 seconds, without your API key; two failed reads in a row take the profile out of rotation until a read passes again, as long as another profile can serve.</div>
+        </div>
       </div>
       <div id="pd_codex_fields" style="display:none">
         <div class="field-group" id="pd_codex_base_url_wrap">

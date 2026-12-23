@@ -179,7 +179,7 @@ This is the part worth being explicit about:
   returned to the client.
 - **Most outbound traffic is the API call you already intended to make** — same
   destination as without this tool. Four other kinds of request go out on their own,
-  and they are all of them:
+  plus a fifth only if you set it up, and they are all of them:
   - a once-a-day version check against GitHub's public API;
   - refreshing a subscription account's own OAuth token with the provider it belongs to
     (`auth.x.ai` for Grok) shortly before it expires, so an account you
@@ -189,7 +189,9 @@ This is the part worth being explicit about:
     read-only usage endpoint (for Grok, the billing read its own CLI makes) every 5–10 minutes. It
     pauses after 30 minutes idle and sends no messages ([details](#keeping-usage-numbers-fresh));
   - for a Claude account whose plan (Pro/Max/Ultra) is still unknown, one read-only
-    account-profile lookup, at most once a day while you're active.
+    account-profile lookup, at most once a day while you're active;
+  - only if you give an API-key profile a health check URL: a plain GET to that URL,
+    without the key, every 30 seconds while you're active.
 
   API keys, Gemini's included, are never polled. Beyond your own requests, a key is used for one
   small test request when you add or enable it, and for a connection test when you ask for one.
@@ -450,6 +452,14 @@ If both are filled, the forced model is always sent first; the default is used o
 endpoint refuses the forced one. A refusal is remembered for that profile, so later requests
 go straight to the model that works. A "prompt is too long" error is never mistaken for a
 refused model.
+
+A server you run yourself can be down while the key is fine. Give the profile a **Health
+check URL** in its edit dialog (for example `http://localhost:8000/health`): while you're
+active it is read every 30 seconds with a plain GET, without the key and without following
+redirects. Two failed reads in a row (no answer within 5 seconds, or anything but 2xx) take
+the profile out of rotation, and the next read that passes puts it back. A read that fails
+while the server is busy answering you is not counted, and a profile that is the only one
+able to serve stays in use. Leave it empty and nothing is read.
 
 ---
 

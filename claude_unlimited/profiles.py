@@ -12,6 +12,7 @@ import secrets
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import urlsplit
 
 from . import activity, connectors, gemini_models, grok_models, net_scope, oauth_credential, openai_credential, secret_store, unsaved_credentials
 from .openai_models import upgrade_reasoning_effort
@@ -79,6 +80,21 @@ def _validate_effort_for_kind(kind: str, effort: Optional[str]) -> None:
         raise ValidationError(f"The reasoning effort of a Grok profile must be one of {list(grok_models.EFFORTS)}.")
     if kind == "gemini" and effort is not None and effort not in gemini_models.EFFORTS:
         raise ValidationError(f"The reasoning effort of a Gemini profile must be one of {list(gemini_models.EFFORTS)}.")
+
+
+def _validate_health_url(profile: Profile) -> None:
+    """A health_url is read with the same transport rules as an api
+    Profile's base_url, so it is held to the same URL rules."""
+    if profile.health_url is None:
+        return
+    if profile.kind != "api":
+        raise ValidationError("health_url applies to API profiles only.")
+    try:
+        net_scope.validate(profile.health_url, allow_http=True)
+        urlsplit(profile.health_url).port  # raises for a port no connection could use
+    except ValueError as exc:
+        raise ValidationError(
+            "health_url must be an http:// or https:// URL, e.g. http://localhost:8000/health.") from exc
 
 
 def _validate_base_url(base_url: str, kind: str = "api") -> None:
@@ -159,7 +175,7 @@ def _validate_field_types(**changes) -> None:
         if key in changes and not isinstance(changes[key], str):
             raise ValidationError(f"{key} must be a string.")
 
-    for key in ("base_url", "default_model", "force_model", "tag_color", "plan", "codex_model"):
+    for key in ("base_url", "default_model", "force_model", "tag_color", "plan", "codex_model", "health_url"):
         if key in changes and changes[key] is not None and not isinstance(changes[key], str):
             raise ValidationError(f"{key} must be a string, or null.")
 
@@ -255,6 +271,7 @@ def create_profile(
     default_model: Optional[str] = None,
     force_model: Optional[str] = None,
     monthly_budget_cap: Optional[float] = None,
+    health_url: Optional[str] = None,
     token_threshold: Optional[int] = None,
     tag_color: Optional[str] = None,
     account_uuid: Optional[str] = None,
@@ -278,7 +295,7 @@ def create_profile(
     # legitimate here and means "compute the next free slot" just below.
     _validate_field_types(
         switch_threshold=switch_threshold, token_threshold=token_threshold,
-        monthly_budget_cap=monthly_budget_cap, automatic=automatic,
+        monthly_budget_cap=monthly_budget_cap, automatic=automatic, health_url=health_url,
         default_model=default_model, force_model=force_model, tag_color=tag_color, plan=plan,
         codex_model=codex_model, codex_reasoning_effort=codex_reasoning_effort,
         claude_config_dir=claude_config_dir, codex_home=codex_home,
@@ -314,6 +331,7 @@ def create_profile(
         default_model=default_model,
         force_model=force_model,
         monthly_budget_cap=monthly_budget_cap,
+        health_url=health_url,
         token_threshold=token_threshold,
         tag_color=tag_color,
         account_uuid=account_uuid,
@@ -326,6 +344,7 @@ def create_profile(
         leave_on_fable_limit=leave_on_fable_limit,
         token_expires_at=token_expires_at if kind == "oauth" else None,
     )
+    _validate_health_url(profile)
 
     if credential_already_encoded:
         # A codex-kind (chatgpt_subscription) credential, already encoded by
@@ -509,6 +528,7 @@ def update_profile(profile_id: str, **changes) -> Profile:
     allowed = {
         "name", "priority", "switch_threshold", "enabled", "automatic",
         "default_model", "force_model", "monthly_budget_cap", "token_threshold", "tag_color", "base_url", "auth_mode", "plan",
+        "health_url",
         "claude_config_dir", "codex_home", "codex_model", "codex_reasoning_effort",
         "forced_for_subagents", "leave_on_fable_limit", "token_expires_at",
     }
@@ -539,6 +559,7 @@ def update_profile(profile_id: str, **changes) -> Profile:
         updated = replace(existing, **changes)
         _validate(updated.name, updated.kind, updated.base_url, updated.auth_mode, updated.tag_color)
         _validate_effort_for_kind(updated.kind, updated.codex_reasoning_effort)
+        _validate_health_url(updated)
         released: list[Profile] = []
         if updated.forced_for_subagents:
             others, released = _claim_forced_subagents(

@@ -268,6 +268,8 @@
   "modal.detail.token_threshold_label": "Presupuesto de tokens",
   "modal.detail.token_threshold_sub": "Rota fuera de este perfil cuando el uso acumulado alcance esta cantidad de tokens — deja en blanco para sin límite",
   "modal.detail.token_threshold_placeholder": "Sin límite",
+  "modal.detail.health_url_label": "URL de comprobación de estado (opcional)",
+  "modal.detail.health_url_help": "Una URL de tu servidor de modelos que responde 2xx mientras está en marcha. Mientras estás activo se consulta cada 30 segundos, sin tu clave de API; dos fallos seguidos sacan el perfil de la rotación hasta que una consulta vuelva a salir bien, siempre que otro perfil pueda atender las solicitudes.",
   "modal.detail.remove_label": "Eliminar este perfil",
   "modal.detail.save": "Guardar cambios",
   "modal.confirm.hint": "Escribe el nombre del perfil para confirmar",

@@ -68,6 +68,7 @@ from . import project_attribution
 from . import project_usage
 from . import session_tokens
 from . import updater
+from . import upstream
 from . import usage_history
 from .config import APP_DIR, DEFAULT_SWITCH_THRESHOLD, GROK_ACCOUNTS_DIR, ensure_app_dir, load_pool, update_settings
 from .gateway import Gateway, GatewayResult
@@ -372,6 +373,7 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False, model
         "default_model": p.default_model,
         "force_model": p.force_model,
         "monthly_budget_cap": p.monthly_budget_cap,
+        "health_url": p.health_url,
         "token_threshold": p.token_threshold,
         "tag_color": p.tag_color,
         "account_uuid": p.account_uuid,
@@ -2398,6 +2400,26 @@ def _run_usage_probe_tick() -> None:
         _usage_probe_tick_lock.release()
 
 
+def _run_health_checks() -> None:
+    """One read of each enabled api Profile's health_url, only while the
+    user is active (the usage reads' idle gate), so an idle machine sends
+    nothing. No credential goes with it. Never raises, and one Profile that
+    fails here does not cost the others their read."""
+    if not _usage_probe.is_active():
+        return
+    try:
+        profiles = load_pool().profiles
+    except Exception:  # noqa: BLE001 - a background courtesy, never a crash
+        return
+    for profile in profiles:
+        if profile.enabled and profile.kind == "api" and profile.health_url:
+            try:
+                ok, detail = upstream.check_health(profile.health_url)
+                _gateway.record_health(profile, ok, detail)
+            except Exception:  # noqa: BLE001 - as above
+                pass
+
+
 def _usage_probe_loop() -> None:
     while True:
         woken = _gateway.usage_recheck_wakeup.wait(usage_probe.TICK_SECONDS)
@@ -2411,6 +2433,7 @@ def _usage_probe_loop() -> None:
             except Exception:  # noqa: BLE001
                 pass
         _run_usage_probe_tick()
+        _run_health_checks()
 
 
 def _update_check_loop() -> None:

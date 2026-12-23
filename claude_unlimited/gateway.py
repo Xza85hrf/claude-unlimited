@@ -841,6 +841,12 @@ class Gateway:
         # once — e.g. two concurrent `claude-unlimited code --profile`
         # terminals pinned to different Profiles.
         self._in_flight: set[str] = set()
+        # health_url reads (record_health): failed reads in a row per Profile,
+        # and, while they keep it cooled, (the deadline they set, the later
+        # part of a request's own cooldown it covers, or None), so a passing
+        # read lifts the first and leaves the second.
+        self._health_failures: dict[str, int] = {}
+        self._health_cooled: dict[str, tuple] = {}
         # Per-branch account pins: {(lineage_session_id, agent_id): BranchPin}.
         # A "branch" is one conversation thread — a session's main agent, or
         # one of its subagents (project_attribution.branch_key). Pinning keeps
@@ -3957,6 +3963,72 @@ class Gateway:
                                 current_profile_id=self._current_profile_id)
         updated = record_credits(snapshot, profile_id, credits.has_credits, credits.balance)
         self._runtime = {rt.profile_id: rt for rt in updated.profiles}
+
+    # Failed health reads in a row before the Profile is cooled down: one
+    # refused read is usually a server restarting.
+    HEALTH_FAILURES_TO_COOL = 2
+    # How long one failing read keeps the Profile cooled. Reads come every
+    # usage_probe.TICK_SECONDS while the user is active, so a server that
+    # stays down stays cooled; one that comes back is lifted by the next read.
+    HEALTH_COOLDOWN_SECONDS = 90.0
+
+    def record_health(self, profile: Profile, ok: bool, detail: str) -> None:
+        """Fold one health_url read into rotation. A second failing read in a
+        row cools the Profile down, which rotation already skips; each
+        failing read after it renews that cooldown, and none shortens a
+        longer one a request has set. A passing read undoes only that: a
+        cooldown a request set, before or since, still runs to its own end.
+
+        A check is weaker evidence than a turn. So a read that starts to fail
+        while the Profile is answering a turn is not counted: a server busy
+        with it may be too busy to say it is up. And the only Profile that
+        can serve is never cooled, since then every turn would be refused."""
+        serving = profile.id in self.serving_now_ids()
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            before = self._health_failures.get(profile.id, 0)
+            if not ok and serving and before < self.HEALTH_FAILURES_TO_COOL:
+                return
+            failures = self._health_failures[profile.id] = 0 if ok else before + 1
+            if max(before, failures) < self.HEALTH_FAILURES_TO_COOL:
+                return
+            # Expired cooldowns are over for this count, but only in a copy:
+            # handle() is what writes that back, and announces it.
+            snapshot = recover_expired_cooldowns(self._sync_snapshot(load_pool()), now)
+            others = any(rt.profile_id != profile.id and rt.automatic and rt.state == ProfileState.ELIGIBLE
+                         for rt in snapshot.profiles)
+            rt = self._runtime.get(profile.id)
+            if rt is None:
+                return  # removed while it was being read
+            set_until, request_until = self._health_cooled.pop(profile.id, (None, None))
+            cooling = rt.state == ProfileState.COOLDOWN
+            ours = cooling and set_until is not None and rt.cooldown_until == set_until
+            if not ours:
+                request_until = rt.cooldown_until if cooling else None
+            if request_until is not None and request_until <= now:
+                request_until = None
+            until = now + timedelta(seconds=self.HEALTH_COOLDOWN_SECONDS)
+            cool = not ok and others and (rt.state == ProfileState.ELIGIBLE or ours
+                                          or (cooling and rt.cooldown_until < until))
+            if cool:
+                self._health_cooled[profile.id] = (until, request_until)
+                if request_until is None:
+                    self._unavailable_cause[profile.id] = "network"
+            if cool or ours:
+                deadline = until if cool else request_until
+                self._runtime[profile.id] = replace(
+                    rt, state=ProfileState.ELIGIBLE if deadline is None else ProfileState.COOLDOWN,
+                    cooldown_until=deadline,
+                    budget_unavailable=rt.budget_unavailable and request_until is not None)
+        if ok:
+            activity.record("rotation", f"{profile.name} — health check passing again",
+                            meta=f"after {before} failed checks")
+        elif failures == self.HEALTH_FAILURES_TO_COOL or (cool and not ours):
+            activity.record("error", f"{profile.name} — health check failing",
+                            meta=f"{detail}; " + ("cooled down until a check passes" if others
+                                                  else "still used, no other profile can serve"))
+        if cool or ours:
+            self._persist()
 
     def _no_eligible_cause(self, snapshot) -> tuple:
         """(error code, message) when no Profile can serve and quota is not

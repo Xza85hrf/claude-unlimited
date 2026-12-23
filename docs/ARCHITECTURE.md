@@ -216,6 +216,14 @@ other failures 5 min → 1 h. Backoff persists in `usage_probe_state.json`. Toke
 refreshed only through the existing per-Profile refresh clocks. The same tick backfills a missing Claude plan (`daemon._backfill_plan`): the read-only profile lookup the add flows use, at most one per tick and once per 24 h per account (`Scheduler.claim_plan_lookup`, attempt time persisted), skipping disabled, auth-invalid, setup-token, Codex and API accounts. Off switch:
 `Settings.keep_usage_fresh`.
 
+The same loop, after each tick, reads every enabled api Profile's `health_url` while the user is
+present, whatever `keep_usage_fresh` says (`daemon._run_health_checks`, `upstream.check_health`:
+GET, no credential, no redirect followed, 5 s for the whole read). `Gateway.record_health` cools the
+Profile down for `HEALTH_COOLDOWN_SECONDS` after `HEALTH_FAILURES_TO_COOL` failed reads in a row,
+renews that on each further failure, never shortens a longer cooldown, and once a read passes gives
+back whatever is left of a request's own cooldown. It does not cool the only Profile that can serve,
+and does not count a read that starts failing while the Profile is answering a turn.
+
 ## Usage tracking
 
 Each recorded event also carries `requested_model` whenever the client asked for a
