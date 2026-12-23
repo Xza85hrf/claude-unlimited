@@ -125,7 +125,7 @@ def doctor() -> int:
     try:
         import claude_unlimited.secret_store as _ss
 
-        print(f"Secret store: OK — {_ss.BACKEND_NAME} backend loaded")
+        print(f"Secret store: OK — {_ss.backend_in_use()}")
     except Exception as exc:
         print(f"Secret store: MISSING — {exc}")
         ok = False

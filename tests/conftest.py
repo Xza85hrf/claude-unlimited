@@ -51,6 +51,7 @@ def no_real_user_config(monkeypatch, tmp_path):
     import claude_unlimited.runtime_state as runtime_state
     import claude_unlimited.session_tokens as session_tokens
     import claude_unlimited.usage_history as usage_history
+    from claude_unlimited.secret_store import encrypted_file
     app = tmp_path / "app"
     monkeypatch.setattr(runtime_state, "RUNTIME_STATE_FILE", app / "runtime_state.json")
     monkeypatch.setattr(activity, "ACTIVITY_FILE", app / "activity.jsonl")
@@ -59,6 +60,9 @@ def no_real_user_config(monkeypatch, tmp_path):
     monkeypatch.setattr(project_usage, "USAGE_FILE", app / "project_usage.json")
     monkeypatch.setattr(usage_history, "USAGE_HISTORY_FILE", app / "usage_history.jsonl")
     monkeypatch.setattr(daemon, "PID_FILE", app / "daemon.pid")
+    # On Linux without a usable Secret Service (CI has none), any test that
+    # reaches the real secret store saves here.
+    monkeypatch.setattr(encrypted_file, "SECRETS_DIR", app / "secrets")
 
     # The HUD installer writes into ~/Applications and ~/Library/LaunchAgents.
     # A test that reached those would uninstall the user's own HUD — so point
@@ -103,6 +107,15 @@ def no_background_threads_outliving_a_test(monkeypatch):
             pass
 
     monkeypatch.setattr(gateway.Gateway, "_schedule_credential_checks", run_inline)
+
+
+@pytest.fixture(autouse=True)
+def no_real_keyring_probe(monkeypatch):
+    """`doctor` asks the secret store where a save would land, and on Linux
+    that stores and clears a probe item in the real keyring. Tests of the
+    probe call linux_secretservice.backend_in_use with secret-tool mocked."""
+    import claude_unlimited.secret_store as secret_store
+    monkeypatch.setattr(secret_store, "backend_in_use", lambda: secret_store.BACKEND_NAME)
 
 
 @pytest.fixture(autouse=True)

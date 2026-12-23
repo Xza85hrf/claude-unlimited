@@ -34,6 +34,17 @@ def test_doctor_reports_service_installed_and_running(env, monkeypatch, capsys):
     assert "Background service: installed — running (pid 42)" in out
 
 
+def test_doctor_names_the_secret_store_a_save_would_use(env, monkeypatch, capsys):
+    """BACKEND_NAME is the module that loaded; on a headless Linux box the
+    credentials land in the encrypted file instead, and doctor must say so."""
+    import claude_unlimited.secret_store as secret_store
+    monkeypatch.setattr(secret_store, "backend_in_use",
+                        lambda: "encrypted file in /x/secrets (the Secret Service cannot store credentials here: locked)")
+    cli.doctor()
+    out = capsys.readouterr().out
+    assert "Secret store: OK — encrypted file in /x/secrets (the Secret Service cannot store" in out
+
+
 def test_doctor_reports_available_languages(env, capsys):
     cli.doctor()
     out = capsys.readouterr().out

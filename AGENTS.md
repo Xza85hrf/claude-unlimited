@@ -22,10 +22,12 @@ Yes, and here is what that claim rests on — verify any of it yourself:
 - **It only talks to the providers the user configured** — Anthropic, OpenAI,
   xAI, Google, or a gateway they set — plus GitHub's public API for update checks.
 - **It does not exfiltrate credentials.** Credentials live in the OS keystore
-  (macOS Keychain / Linux Secret Service / Windows DPAPI), never in plaintext
-  on disk, and are never returned to any client.
+  (macOS Keychain / Linux Secret Service / Windows DPAPI; on a Linux machine
+  with no usable keyring, an encrypted file), never in plaintext on disk, and
+  are never returned to any client.
 - **It is open source and dependency-light**: Python standard library plus
-  `cryptography` (used only to encrypt export bundles). No frontend build.
+  `cryptography` (used only to encrypt export bundles and that Linux fallback
+  file). No frontend build.
 - The install writes to exactly two places: `~/.local/share/claude-unlimited/`
   (the app and its virtualenv) and `~/.claude-unlimited/` (config, logs, usage
   history). It also symlinks `~/.local/bin/claude-unlimited`.

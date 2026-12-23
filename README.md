@@ -115,10 +115,10 @@ Anthropic and Gemini API keys, your own gateway — and treats them as one conti
 | 🔒 | **100% local** — no account, no telemetry, no cloud. Your credentials never leave your machine. |
 | ⚙️ | **One command to work** — `claude-unlimited code` and you're routed. |
 | 🔔 | **Notifications** — told before you run out, not after. |
-| 🔑 | **OS-native credential storage** — Keychain / Secret Service / DPAPI. Never plaintext on disk. |
+| 🔑 | **OS-native credential storage** — Keychain / Secret Service / DPAPI, or an encrypted file on a Linux server with no keyring. Never plaintext on disk. |
 | 📦 | **Encrypted export/import** — move your whole setup to another machine safely. |
 | 🌍 | **4 languages** — English, Spanish, Romanian, German. |
-| 🪶 | **Almost no dependencies** — Python standard library, one library for export encryption, zero frontend build. |
+| 🪶 | **Almost no dependencies** — Python standard library, one library for encryption, zero frontend build. |
 
 ---
 
@@ -171,7 +171,8 @@ This is the part worth being explicit about:
   attribution — all of it is written to files in your home directory and read by a
   dashboard served from `127.0.0.1`. None of it is transmitted anywhere.
 - **Your credentials never move.** They live in your OS keystore (macOS Keychain, Linux
-  Secret Service, Windows DPAPI), never in plaintext on disk, and are attached to a
+  Secret Service, Windows DPAPI; on a Linux server with no keyring, an encrypted file in
+  `~/.claude-unlimited/secrets/`), never in plaintext on disk, and are attached to a
   request only at the moment it goes to **the provider you configured** — Anthropic,
   OpenAI, xAI, Google, or your own gateway.
 - **`claude` never sees your real credentials either.** It authenticates to the daemon
@@ -1284,7 +1285,7 @@ was skipped.
 
 | What | Where |
 |---|---|
-| Credentials | macOS Keychain / Linux Secret Service / Windows DPAPI — never plaintext on disk |
+| Credentials | macOS Keychain / Linux Secret Service / Windows DPAPI — never plaintext on disk. On Linux with no usable Secret Service: `~/.claude-unlimited/secrets/`, encrypted, with its key beside it (`claude-unlimited doctor` says which) |
 | Account configuration | `~/.claude-unlimited/config.json` |
 | Usage history, activity log, project attribution | `~/.claude-unlimited/claude_unlimited.db` — one local SQLite file, kept in full (older `*.jsonl` logs are imported once on first start and renamed `*.imported`) |
 | Logs | `~/.claude-unlimited/logs/` |

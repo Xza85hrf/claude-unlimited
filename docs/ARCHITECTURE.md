@@ -86,12 +86,15 @@ kind is not verified on the others — this is the project's most repeated defec
   via `asdict()` but load by explicit enumeration, so the load side is what drifts.
 - `profiles.py` — the only place config.json and the keychain are coordinated. Validates
   everything a caller may set, because `load_pool()` coerces on read.
-- `secret_store/` — credentials, one backend per OS behind one interface.
+- `secret_store/` — credentials, one backend per OS behind one interface. On Linux,
+  `encrypted_file.py` takes what the Secret Service cannot store
+  ([ADR 0012](adr/0012-encrypted-file-secret-store-on-headless-linux.md)).
 - `runtime_state.py` — the Dashboard-visible slice of live state, across restarts. A
   display cache: rotation state itself deliberately does not persist.
 - `usage_history.py` / `pricing.py` — per-request tokens and estimated cost.
 - `activity.py` — the append-only event log behind the Activity page.
-- `export_import.py` — encrypted bundles. The only user of `cryptography`.
+- `export_import.py` — encrypted bundles. One of the two users of `cryptography`, with
+  `secret_store/encrypted_file.py`.
 
 **Surface**
 
@@ -292,7 +295,7 @@ if you are the first to run it elsewhere.
 
 | | macOS | Linux | Windows |
 |---|---|---|---|
-| Credentials | Keychain ✅ | Secret Service | DPAPI |
+| Credentials | Keychain ✅ | Secret Service, else an encrypted file | DPAPI |
 | Auto-start | launchd ✅ | systemd --user | Task Scheduler |
 | Notifications | osascript ✅ | notify-send | PowerShell toast |
 

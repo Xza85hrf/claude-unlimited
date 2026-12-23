@@ -7,7 +7,7 @@ Claude Unlimited is a local daemon holding real provider credentials (Anthropic,
 Claude Unlimited defends against:
 
 - **A malicious website in your browser.** The daemon binds to `127.0.0.1` only and validates the `Host` header on every request (blocking DNS-rebinding), so a page open in another tab can't reach the Dashboard's API. State-changing requests additionally require a per-run CSRF token that only same-origin JavaScript can obtain.
-- **Another process on your machine reading credentials off disk.** Credentials are not kept on disk in plain text — they're stored in the OS's native secret store (macOS Keychain, Linux Secret Service, Windows DPAPI) and never appear in `config.json`, logs, or any API response. The one exception is brief: `codex login`, `grok login` and, off macOS, `claude auth login` write a plaintext token file into the account's isolated login directory, which is deleted as soon as its contents are imported into the secret store.
+- **Another process on your machine reading credentials off disk.** Credentials are not kept on disk in plain text — they're stored in the OS's native secret store (macOS Keychain, Linux Secret Service, Windows DPAPI) and never appear in `config.json`, logs, or any API response. On a Linux machine where no Secret Service can store them (a server, an SSH session with no desktop keyring), they go to an encrypted file in `~/.claude-unlimited/secrets/` instead: Fernet, with the key in the same 0700 directory and every file 0600. That keeps them out of plain text and away from other users, but not from a process running as you, which can read the key as well; `claude-unlimited doctor` names the store in use (see [`docs/adr/0012-encrypted-file-secret-store-on-headless-linux.md`](docs/adr/0012-encrypted-file-secret-store-on-headless-linux.md)). The one exception is brief: `codex login`, `grok login` and, off macOS, `claude auth login` write a plaintext token file into the account's isolated login directory, which is deleted as soon as its contents are imported into the secret store.
 - **XSS via a crafted Profile name, project name, or model string.** Every piece of user- or upstream-controlled text is HTML-escaped before being rendered in the Dashboard.
 
 Claude Unlimited does **not** defend against:
@@ -25,6 +25,7 @@ Nothing — usage stats, project attribution, the activity log, your Profile con
 - CSRF tokens generated with `secrets.token_urlsafe(32)`, compared with `secrets.compare_digest` (constant-time).
 - The local placeholder token `claude` authenticates with is compared the same way, and is never sent to a provider.
 - Export bundles containing credentials are always passphrase-encrypted (Fernet, PBKDF2-HMAC-SHA256 at 600,000 iterations — the OWASP 2023 floor — with a fresh random salt per export).
+- The Linux encrypted-file store creates every file 0600 from the first byte (never written first and narrowed after), writes through a temp file and a rename so a crash cannot leave half a credential, and reads its copy before the keyring's, since it only holds a credential whose newest save could not reach the keyring.
 - Request logging is disabled by default in the HTTP handler specifically so a path, header, or query string containing something sensitive is never written to a log file.
 
 ## Reporting a vulnerability
@@ -38,4 +39,4 @@ Please include:
 
 ## Platform-specific notes
 
-The macOS backend (Keychain, `launchd`) is verified against real hardware. The Linux (`secret-tool`, `systemd --user`) and Windows (DPAPI, Task Scheduler) backends are real, unit-tested code that has not yet been run against real Linux/Windows hardware — see [`docs/adr/0005-windows-linux-backends-unverified-first-cut.md`](docs/adr/0005-windows-linux-backends-unverified-first-cut.md). If you find a security-relevant issue specific to those platforms, it's especially valuable to report.
+The macOS backend (Keychain, `launchd`) is verified against real hardware. The Linux (`secret-tool` with its encrypted-file fallback, `systemd --user`) and Windows (DPAPI, Task Scheduler) backends are real, unit-tested code that has not yet been run against real Linux/Windows hardware — see [`docs/adr/0005-windows-linux-backends-unverified-first-cut.md`](docs/adr/0005-windows-linux-backends-unverified-first-cut.md). If you find a security-relevant issue specific to those platforms, it's especially valuable to report.
