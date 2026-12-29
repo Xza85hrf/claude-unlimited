@@ -815,7 +815,7 @@ def _bad_certificate(verify_message):
 ])
 def test_activity_names_why_a_connection_failed(pool_env, activity_lines, monkeypatch, error, cause):
     monkeypatch.setattr(gateway_module, "NETWORK_RETRY_DELAY_SECONDS", 0)
-    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
 
     def transport(req):
         raise error
@@ -826,6 +826,11 @@ def test_activity_names_why_a_connection_failed(pool_env, activity_lines, monkey
     gw.handle("POST", "/v1/messages", {}, b"{}")
     assert [meta for text, meta in activity_lines if text == "A — could not reach upstream"] == [
         f"{cause}; pinned profile, not rotating", f"{cause}, rotating to next eligible profile"]
+    # A Claude subscription keeps its place, with a line of its own.
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    Gateway(transport=transport).handle("POST", "/v1/messages", {}, b"{}")
+    text, meta = activity_lines[-1]
+    assert text == "A — could not reach Anthropic" and meta.startswith(f"{cause}; answer passed on")
     assert "secret" not in str(activity_lines)   # an error's own text can hold a proxy password
 
 

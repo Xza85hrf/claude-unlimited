@@ -1895,7 +1895,7 @@ class Gateway:
                 # observation be overwritten by this thread's stale snapshot —
                 # silently reviving a Profile another thread had just learned
                 # was out of quota.
-                kept = self._keep_unreachable(profile, forced_profile_id, fit, slot)
+                kept = self._keep_unreachable(profile, forced_profile_id, fit, slot, exc)
                 if kept is not None:
                     return kept
                 with self._lock:
@@ -1927,12 +1927,12 @@ class Gateway:
                 # a repair never mutates the caller's stored conversation.
                 try:
                     signature_error, resp = _peek_error_body(resp)
-                except (OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException) as exc:
                     # A partial error body cannot be relayed as a complete400.
                     # Release the slot and use the existing upstream-failure
                     # policy before any response bytes reach the caller.
                     resp.connection.close()
-                    kept = self._keep_unreachable(profile, forced_profile_id, fit, slot)
+                    kept = self._keep_unreachable(profile, forced_profile_id, fit, slot, exc)
                     if kept is not None:
                         return kept
                     with self._lock:
@@ -1980,7 +1980,7 @@ class Gateway:
                     # As for the other error bodies read here: a partial one
                     # cannot be relayed as a complete answer.
                     resp.connection.close()
-                    kept = self._keep_unreachable(profile, forced_profile_id, fit, slot)
+                    kept = self._keep_unreachable(profile, forced_profile_id, fit, slot, exc)
                     if kept is not None:
                         return kept
                     with self._lock:
@@ -4701,7 +4701,7 @@ class Gateway:
         return (refusal, True) if moves_on else (observation, False)
 
     def _keep_unreachable(self, profile: Profile, forced_profile_id: Optional[str], fit: Optional[RequestFit],
-                          slot: Optional[int]) -> Optional[GatewayResult]:
+                          slot: Optional[int], exc: Exception) -> Optional[GatewayResult]:
         """The answer to a request whose Claude subscription could not reach
         Anthropic, or None when the usual cooldown and rotation apply. Every
         Claude subscription uses the same address, so trying them one by one
@@ -4714,7 +4714,8 @@ class Gateway:
             if forced_profile_id is None and self._another_kind_can_serve(fit):
                 return None
             self._mark_profile_idle(profile.id, slot)
-        self._note_kept(profile, "unreachable", "could not reach Anthropic")
+        self._note_kept(profile, "unreachable", "could not reach Anthropic",
+                        cause=_connection_failure(exc))
         return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
                              error="upstream_unreachable",
                              error_detail="[claude-unlimited] Could not reach Anthropic (network error). "
@@ -4724,7 +4725,7 @@ class Gateway:
     _OVERLOAD_NOTE_INTERVAL_SECONDS = 600.0
     _IMAGES_NOTE_INTERVAL_SECONDS = 600.0
 
-    def _note_kept(self, profile: Profile, trouble: str, text: str) -> None:
+    def _note_kept(self, profile: Profile, trouble: str, text: str, cause: str = "") -> None:
         """The Activity line for an overload or a network failure that changed
         no Profile's state, and would otherwise leave no trace on the
         Dashboard. A client retries many times over, so one line per kind of
@@ -4737,8 +4738,8 @@ class Gateway:
                 return
             self._kept_noted_at[trouble] = tick
         activity.record("error", f"{profile.name} — {text}",
-                         meta="answer passed on to the client, which retries; the account stays in rotation")
-
+                         meta=f"{cause}; " * bool(cause)
+                         + "answer passed on to the client, which retries; the account stays in rotation")
 
     def _manual_only_allowed(self, pool: Pool, branch, is_subagent: bool) -> Optional[str]:
         """The one manual-only Profile a refused request could still get: the
