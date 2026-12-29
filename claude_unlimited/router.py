@@ -460,17 +460,23 @@ def spending_on_credits(p: ProfileRuntime) -> bool:
     return used is not None and used >= p.switch_threshold
 
 
+def quota_back_at(p: ProfileRuntime) -> Optional[datetime]:
+    """When a spent or draining Profile can serve again.
+
+    A week-spent account whose 5h reset is unknown waits for the weekly one.
+    When the week was the spent window, its reset is the one that matters."""
+    if p.kind == "codex" and (p.last_usage_percent_7d or 0) >= 100 and p.resets_at_7d is not None:
+        return max(p.resets_at, p.resets_at_7d) if p.resets_at else p.resets_at_7d
+    return p.resets_at
+
+
 def recover_expired_cooldowns(pool: PoolSnapshot, now: datetime) -> PoolSnapshot:
     """Moves any COOLDOWN/EXHAUSTED profile whose deadline has passed back to
     ELIGIBLE. Call this before choose() on each request boundary."""
 
     new_profiles = []
     for p in pool.profiles:
-        # A week-spent account whose 5h reset is unknown waits for the weekly one.
-        # When the week was the spent window, its reset is the one that matters.
-        week_full = p.kind == "codex" and (p.last_usage_percent_7d or 0) >= 100 and p.resets_at_7d is not None
-        deadline = max(p.resets_at, p.resets_at_7d) if (week_full and p.resets_at) else \
-            (p.resets_at_7d if week_full else p.resets_at)
+        deadline = quota_back_at(p)
         if p.state == ProfileState.COOLDOWN and p.cooldown_until is not None and now >= p.cooldown_until:
             new_profiles.append(_replace(p, state=ProfileState.ELIGIBLE, cooldown_until=None, budget_unavailable=False))
         elif p.state in (ProfileState.EXHAUSTED, ProfileState.DRAINING) and deadline is not None \
