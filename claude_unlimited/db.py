@@ -9,9 +9,11 @@ Three properties this module owes the rest of the daemon:
 
 * **It can never take the daemon down.** Opening, migrating or writing can all
   fail (a corrupt file, a full disk, a read-only home). Any such failure puts
-  the module in DEGRADED mode: `available()` goes False, reads return empty,
-  writes no-op, and the caller carries on. Activity lines and usage rows are
-  worth less than the request that was being served.
+  the module in DEGRADED mode: `available()` goes False, `query()` returns
+  empty, writes no-op, and the caller carries on. Activity lines and usage
+  rows are worth less than the request that was being served. A caller that
+  reports or enforces a figure uses `read()` instead, which raises StoreError:
+  "could not be read" must not reach it as "nothing recorded".
 * **It follows `config.APP_DIR` at call time**, never at import. The daemon has
   one directory for its whole run, but the test suite swaps `APP_DIR` per test,
   and a connection cached across that swap would read another test's database.
@@ -96,6 +98,10 @@ _usage_epoch = 0
 # The read pool: at most this many read-only handles, shared by every thread.
 # A handle is only ever borrowed for the length of one statement.
 READ_POOL_SIZE = 6
+
+
+class StoreError(sqlite3.Error):
+    """A read the store could not answer. Raised by `read()` only."""
 
 
 def path() -> Path:
@@ -488,15 +494,25 @@ def _read_pool() -> Optional[_ReadPool]:
         return _pool
 
 
-def query(sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+def read(sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
     """A read, on a pooled read-only handle: it does not wait for the writer,
-    for a slow report, or for any other reader beyond the pool bound."""
+    for a slow report, or for any other reader beyond the pool bound. Raises
+    StoreError when the store cannot answer."""
     pool = _read_pool()
     if pool is None:
-        return []
+        raise StoreError(degraded_reason() or "the usage store is not available")
     try:
         return pool.run(sql, params)
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreError(f"{type(exc).__name__}: {exc}"[:200]) from exc
+
+
+def query(sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+    """read(), with a failure answered as no rows: for callers to which an
+    unreadable store and an empty one are the same thing."""
+    try:
+        return read(sql, params)
+    except StoreError:
         return []
 
 

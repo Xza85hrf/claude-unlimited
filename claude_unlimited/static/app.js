@@ -1131,7 +1131,11 @@ async function loadStats(opts = {}) {
   try {
     data = await api(`/api/usage/stats?range=${encodeURIComponent(_statsRange)}`, opts);
   } catch (e) {
-    if (e.name === 'AbortError') return;
+    if (e.code === 'store_unreadable') {
+      _statsFingerprint = null;
+      statsDestroyPlot();
+      setLiveHtml(el, `<div class="empty">${esc(e.message)}</div>`);
+    }
     return;
   }
   // pollLiveUpdate calls this every second. Rebuilding the chart that often
@@ -2576,6 +2580,7 @@ async function loadProjectUsage(opts = {}) {
 const MODEL_COLORS = ['#43C6FF', '#FF5FA6', '#35D07F', '#FFB020', '#C97BFF', '#2FD9C4', '#FF5C5C', '#5C5C63'];
 
 function formatTokenCount(n) {
+  if (n === null || n === undefined) return '—';
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
   if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
   return String(n);
@@ -2855,6 +2860,9 @@ async function loadUsageSummary(opts = {}) {
   } catch (e) {
     if (e.name === 'AbortError') return;
     // Overview stays usable even if usage data can't be loaded.
+    if (e.code === 'store_unreadable') {
+      setLiveHtml(document.getElementById('costRow'), `<div class="empty">${esc(e.message)}</div>`);
+    }
   }
 }
 

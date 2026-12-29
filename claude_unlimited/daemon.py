@@ -384,7 +384,8 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False, model
     `usage` is this Profile's lifetime {"tokens", "cost_usd"} from
     usage_history.usage_by_profile(). An api-kind Profile has no
     session-based rate-limit window to show, so the Dashboard shows this
-    instead. None reads as "no usage recorded yet", not "unknown".
+    instead. None reads as "no usage recorded yet", not "unknown"; unknown is
+    a "tokens" of None, which the Dashboard shows as a dash.
 
     `in_use_now` (see Gateway.in_flight_ids()) differs from
     current_profile_id in GET /api/status: several Profiles can be in use at
@@ -798,6 +799,20 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_store_error(self, exc: db.StoreError) -> None:
+        """The usage store cannot answer. Said, rather than reported as 0:
+        a zero here reads as a day without usage."""
+        self._send_json(503, {"error": "store_unreadable",
+                              "message": f"The usage store cannot be read ({exc})."})
+
+    def _send_report(self, compute) -> None:
+        try:
+            report = _single_flight(self.path, compute)
+        except db.StoreError as exc:
+            self._send_store_error(exc)
+            return
+        self._send_json(200, report)
+
     def _send_raw_json(self, status: int, body: bytes, *, download_name: str | None = None) -> None:
         """Like _send_json, but for an already-serialized byte body (an
         export bundle) rather than an object to json.dumps."""
@@ -1000,7 +1015,12 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             runtime_map = _gateway.runtime_snapshot()
             # Aggregated in SQL, not by loading the table: the Dashboard polls
             # this once a second and the table grows forever.
-            usage_map = usage_history.totals_by_profile()
+            try:
+                usage_map, last_use = usage_history.totals_by_profile(), usage_history.latest_by_profile()
+            except db.StoreError:
+                # The Profiles are still listed and usable; only their figures are unknown.
+                unknown = {"tokens": None, "cost_usd": None}
+                usage_map, last_use = {p.id: unknown for p in load_pool().profiles}, {}
             in_flight = _gateway.in_flight_ids()
             pool = load_pool()
             items = [_profile_to_public_dict(p, runtime_map.get(p.id), usage_map.get(p.id), p.id in in_flight,
@@ -1008,7 +1028,6 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                      for p in pool.profiles]
             live_agents = _gateway.live_agent_counts()
             on_account = _gateway.agents_on_account_seconds()
-            last_use = usage_history.latest_by_profile()
             now_utc = datetime.now(timezone.utc)
             for item in items:
                 # A disabled account serves nothing, so a leftover pin is not a live agent.
@@ -1177,9 +1196,13 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/usage/projects":
-            counts = project_usage.get_counts()
+            try:
+                counts = project_usage.get_counts()
+                token_totals = usage_history.totals_by_project()
+            except db.StoreError as exc:
+                self._send_store_error(exc)
+                return
             total = sum(counts.values())
-            token_totals = usage_history.totals_by_project()
             items = [
                 {
                     "project_id": pid,
@@ -1257,7 +1280,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     # store did not take their rows.
                     "unsaved": db.unsaved_rows(),
                 }
-            self._send_json(200, _single_flight(self.path, compute))
+            self._send_report(compute)
             return
 
         if path == "/api/usage/summary":
@@ -1303,7 +1326,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     "pricing_source": pricing.PRICING_SOURCE,
                     "pricing_fetched": pricing.PRICING_FETCHED,
                 }
-            self._send_json(200, _single_flight(self.path, compute))
+            self._send_report(compute)
             return
 
         if path == "/api/activity":
@@ -2847,6 +2870,13 @@ def _oauth_refresh_loop() -> None:
         db.write_waiting()   # with no request coming in, nothing else would write them
 
 
+def _warm_usage_rollup() -> None:
+    try:
+        usage_history.totals_by_profile()
+    except db.StoreError:
+        pass  # the next caller asks again, and reports it
+
+
 def run_foreground(host: str = LOOPBACK_HOST, port: int = DEFAULT_PORT) -> None:
     server = make_server(host, port)
     # Before the first request, and before anybody can change ECO's mode.
@@ -2887,7 +2917,7 @@ def run_foreground(host: str = LOOPBACK_HOST, port: int = DEFAULT_PORT) -> None:
     # Build the lifetime-totals rollup now, off the serving threads, so the first
     # Dashboard load after a restart does not pay for the one full pass over the
     # table (usage_history._Rollup).
-    threading.Thread(target=usage_history.totals_by_profile, daemon=True, name="usage-rollup-warm").start()
+    threading.Thread(target=_warm_usage_rollup, daemon=True, name="usage-rollup-warm").start()
     threading.Thread(target=_oauth_refresh_loop, daemon=True).start()
     threading.Thread(target=_update_check_loop, daemon=True).start()
     threading.Thread(target=_usage_probe_loop, daemon=True, name="usage-probe").start()

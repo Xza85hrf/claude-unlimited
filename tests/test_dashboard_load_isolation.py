@@ -145,8 +145,8 @@ def test_a_poll_after_the_first_does_not_scan_the_table(env, monkeypatch):
         _record(f"p{i % 3}", i)
     usage_history.totals_by_profile()                        # warm
     seen = []
-    real = db.query
-    monkeypatch.setattr(db, "query", lambda sql, params=(): (seen.append(sql), real(sql, params))[1])
+    real = db.read
+    monkeypatch.setattr(db, "read", lambda sql, params=(): (seen.append(sql), real(sql, params))[1])
     usage_history.totals_by_profile()
     usage_history.latest_by_profile()
     usage_history.totals_by_project()
