@@ -123,6 +123,23 @@ def test_a_rate_limit_carries_retry_after_and_a_dead_network_has_no_status(monke
     assert usage_probe.fetch_anthropic_usage("t").status is None
 
 
+def test_a_rate_limit_with_a_retry_after_date_carries_the_delay(monkeypatch):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return NOW.astimezone(tz)
+
+    headers = email.message.Message()
+    headers["Retry-After"] = "Tue, 15 Sep 2026 21:30:00 GMT"
+
+    def limited(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", headers, None)
+
+    monkeypatch.setattr(usage_probe, "datetime", FixedClock)
+    monkeypatch.setattr(usage_probe, "_urlopen", limited)
+    assert usage_probe.fetch_anthropic_usage("t") == ProbeResult(status=429, retry_after=1800.0)
+
+
 def test_only_subscription_profiles_have_a_usage_endpoint():
     class P:
         def __init__(self, kind, auth_mode="api_key"):

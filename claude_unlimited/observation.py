@@ -11,8 +11,10 @@ triggers Rotation. A bare rate-limit never does.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional
 
 
@@ -141,11 +143,11 @@ def classify(status_code: int, headers: dict[str, str], now: datetime) -> Observ
         if status_7d == "rejected":
             resets_at = _parse_reset(headers.get("anthropic-ratelimit-unified-7d-reset"))
             return QuotaExhausted(resets_at=resets_at)
-        retry_after = _parse_float(headers.get("retry-after"))
+        retry_after = parse_retry_after(headers.get("retry-after"), now)
         return ShortRateLimit(retry_after_seconds=retry_after)
 
     if status_code == 529 or status_code == 503:
-        retry_after = _parse_float(headers.get("retry-after"))
+        retry_after = parse_retry_after(headers.get("retry-after"), now)
         return ProviderUnavailable(retry_after_seconds=retry_after)
 
     if 200 <= status_code < 300:
@@ -181,6 +183,23 @@ def _usage_snapshot_from_headers(headers: dict[str, str]) -> Optional[UsageSnaps
 
     return UsageSnapshot(percent=round(percent, 2), resets_at=resets_at, confidence="measured",
                           percent_7d=percent_7d, resets_at_7d=resets_at_7d)
+
+
+def parse_retry_after(value: Optional[str], now: datetime) -> Optional[float]:
+    """Return a delay in seconds from a number or an HTTP date."""
+    if not isinstance(value, str):
+        return None
+    seconds = _parse_float(value)
+    if seconds is not None:
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    try:
+        moment = parsedate_to_datetime(value)
+    except (ValueError, IndexError, OverflowError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    seconds = (moment - now).total_seconds()
+    return seconds if seconds > 0 else None
 
 
 def _parse_float(value: Optional[str]) -> Optional[float]:

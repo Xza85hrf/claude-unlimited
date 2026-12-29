@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import config, grok_backend, grok_observation, responses_backend
+from .observation import parse_retry_after
 
 ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 ANTHROPIC_OAUTH_BETA = "oauth-2025-04-20"
@@ -134,14 +135,6 @@ def _number(value) -> Optional[float]:
     return float(value)
 
 
-def _parse_retry_after(value) -> Optional[float]:
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        return None
-    return seconds if seconds > 0 else None
-
-
 def _get(url: str, headers: dict) -> tuple[Optional[int], Optional[float], Optional[object]]:
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
@@ -149,7 +142,8 @@ def _get(url: str, headers: dict) -> tuple[Optional[int], Optional[float], Optio
             raw = response.read()
             status = response.status
     except urllib.error.HTTPError as exc:
-        return exc.code, _parse_retry_after(exc.headers.get("retry-after") if exc.headers else None), None
+        retry_after = exc.headers.get("retry-after") if exc.headers else None
+        return exc.code, parse_retry_after(retry_after, datetime.now(timezone.utc)), None
     except (urllib.error.URLError, OSError, ValueError):
         return None, None, None
     try:
