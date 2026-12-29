@@ -244,6 +244,40 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   responses[statsUrl] = { totals: unknown, by_model: [unknown] };
   await run('delete _lastLiveHtml.statsBody; loadStats()');
   out.stats_unpriced = text(run('_lastLiveHtml.statsBody'));
+  responses['/api/service'] = { installed: true, running: true };
+  responses['/api/service/uninstall'] = {};
+  responses['/api/service/install'] = {};
+  const servicePosts = () => calls.filter(({ url, method }) => url.startsWith('/api/service/') && method === 'POST');
+  await run('loadDaemonServiceStatus()');
+  await run('toggleAutostart()');
+  out.autostart = {
+    opened: els.confirmScrim.classList.contains('open'),
+    warning: document.getElementById('confirm_body').textContent,
+    before_confirm: servicePosts(),
+  };
+  await run('submitConfirmModal()');
+  out.autostart.without_word = servicePosts();
+  run('closeConfirmModal()');
+  out.autostart.after_cancel = servicePosts();
+  out.autostart.enabled_after_cancel = !els.autostartToggle.classList.contains('off');
+
+  await run('toggleAutostart()');
+  responses['/api/service'] = { installed: false, running: false };
+  document.getElementById('confirm_input').value = 'STOP';
+  await run('submitConfirmModal()');
+  out.autostart.after_confirm = servicePosts();
+  responses['/api/service'] = { installed: true, running: true };
+  await run('toggleAutostart()');
+  out.autostart.after_enable = servicePosts();
+
+  run('_toasts = []; showToast = (kind, title) => _toasts.push(title)');
+  run("_api = api; api = async (path) => { if (path === '/api/service/uninstall') throw _failure; return _api(path); }");
+  run("_failure = new Error('denied')");
+  await run('setAutostart(false)');
+  out.autostart.refused = run('_toasts');
+  run("_toasts = []; _failure = new TypeError('Failed to fetch')");
+  await run('setAutostart(false)');
+  out.autostart.no_answer = run('_toasts');
 
   console.log(JSON.stringify(out, null, 2));
 })().catch((e) => { console.error(e); process.exit(1); });

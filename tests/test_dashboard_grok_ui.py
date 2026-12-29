@@ -122,3 +122,20 @@ def test_statistics_displays_missing_prices_and_keeps_known_zero(rendered):
     assert "mixed $1.00 · 100% · Unpriced requests: 2" in mixed
     assert "zero $0.00 · 0%" in mixed
     assert mixed.count("unpriced — · Unpriced requests: 2") == 4
+
+
+def test_disabling_autostart_warns_and_requires_confirmation(rendered):
+    autostart = rendered["autostart"]
+    assert autostart["opened"]
+    assert "Open sessions lose their connection" in autostart["warning"]
+    assert autostart["before_confirm"] == autostart["without_word"] == autostart["after_cancel"] == []
+    assert autostart["enabled_after_cancel"]
+    assert [call["url"] for call in autostart["after_confirm"]] == ["/api/service/uninstall"]
+    assert [call["url"] for call in autostart["after_enable"]] == [
+        "/api/service/uninstall", "/api/service/install",
+    ]
+
+
+def test_a_daemon_that_stops_before_it_answers_is_not_reported_as_a_failure(rendered):
+    assert rendered["autostart"]["no_answer"] == []
+    assert rendered["autostart"]["refused"] == ["Couldn't change auto-start"]
