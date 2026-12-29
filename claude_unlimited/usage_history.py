@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
@@ -74,8 +75,8 @@ class UsageEvent:
     session_id: Optional[str] = None
     # How many stored requests this row stands for. Always 1 for a real
     # event; more only for a row the store pre-aggregated (see
-    # aggregated_since), where several requests that share a minute and every
-    # field a chart groups by are summed into one. Every helper below that
+    # aggregated_since), where requests sharing a time bucket and every field
+    # a chart groups by are summed into one. Every helper below that
     # counts requests counts THIS, so a chart drawn from aggregated rows
     # reports the same numbers as one drawn from the events themselves.
     merged_requests: int = 1
@@ -196,7 +197,7 @@ def list_events() -> list[UsageEvent]:
     needs and what the pure helpers below take — but it is the wrong thing to
     call on a path that runs once a second (see the store-backed aggregates
     further down, which do the same work in SQL and allocate nothing)."""
-    return [_event_from_row(r) for r in db.query("SELECT * FROM usage_event ORDER BY id")]
+    return [_event_from_row(r) for r in db.read("SELECT * FROM usage_event ORDER BY id")]
 
 
 def reset() -> None:
@@ -212,6 +213,11 @@ def reset() -> None:
 # garbage collection and a Dashboard that took seconds to answer. The
 # aggregation is SQL's job; the pure helpers above stay for callers that
 # genuinely need the events themselves.
+
+# A failed build of the rollup is not repeated sooner than this. Routing asks
+# for these totals on every request, and each try is a pass over the table.
+ROLLUP_RETRY_SECONDS = 5.0
+
 
 def _month_start_utc() -> str:
     """When this calendar month began (local time, like every other figure
@@ -236,11 +242,16 @@ class _Rollup:
     It is rebuilt from scratch, once, on first use, when a new month begins,
     and whenever rows may have been changed or removed rather than appended
     (`db.usage_epoch()`), so it can never drift from the table.
+
+    When the store cannot be read, snapshot() raises db.StoreError. A build
+    that failed is not kept: remembering it as "no history" would show every
+    total as zero, and read every token budget as unused, until a restart.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._key = None
+        self._failed: Optional[tuple] = None     # (key, retry not before, error) of a failed build
         self._last_id = 0
         self._by_profile: dict[str, list] = {}   # id -> [tokens, cost, priced rows]
         self._by_project: dict[str, list] = {}
@@ -253,11 +264,18 @@ class _Rollup:
             month_start = _month_start_utc()
             key = (db.path(), db.usage_epoch(), month_start)
             if key != self._key:
+                if self._failed and self._failed[0] == key and time.monotonic() < self._failed[1]:
+                    raise db.StoreError(self._failed[2])
+                self._key = None
                 self._month_start = month_start
-                self._rebuild()
-                self._key = key
+                try:
+                    self._rebuild()
+                except db.StoreError as exc:
+                    self._failed = (key, time.monotonic() + ROLLUP_RETRY_SECONDS, str(exc))
+                    raise
+                self._key, self._failed = key, None
             else:
-                self._fold(db.query(
+                self._fold(db.read(
                     """SELECT id, profile_id, project_id, model, requested_model, ts,
                               COALESCE(datetime(ts), '') AS dts,
                               input_tokens + output_tokens AS tokens, cost_usd
@@ -277,24 +295,24 @@ class _Rollup:
         self._by_profile, self._by_project, self._latest = {}, {}, {}
         self._month_cost = {}
         self._last_id = 0
-        top = db.query("SELECT MAX(id) AS top FROM usage_event")
+        top = db.read("SELECT MAX(id) AS top FROM usage_event")
         top_id = (top[0]["top"] or 0) if top else 0
         if not top_id:
             return
         # Bounded by id so a row written mid-rebuild is folded exactly once, by
         # the next incremental call, not counted here and again there.
-        for r in db.query(
+        for r in db.read(
                 """SELECT profile_id, SUM(input_tokens + output_tokens) AS tokens,
                           COALESCE(SUM(cost_usd), 0.0) AS cost, COUNT(cost_usd) AS priced
                      FROM usage_event WHERE id <= ? GROUP BY profile_id""", (top_id,)):
             self._by_profile[r["profile_id"]] = [r["tokens"] or 0, r["cost"], r["priced"]]
-        for r in db.query(
+        for r in db.read(
                 """SELECT project_id, SUM(input_tokens + output_tokens) AS tokens,
                           COALESCE(SUM(cost_usd), 0.0) AS cost, COUNT(cost_usd) AS priced
                      FROM usage_event WHERE id <= ? AND project_id IS NOT NULL AND project_id != ''
                     GROUP BY project_id""", (top_id,)):
             self._by_project[r["project_id"]] = [r["tokens"] or 0, r["cost"], r["priced"]]
-        for r in db.query(
+        for r in db.read(
                 """SELECT profile_id, SUM(cost_usd) AS cost FROM usage_event
                     WHERE id <= ? AND cost_usd IS NOT NULL AND datetime(ts) >= ?
                     GROUP BY profile_id""", (top_id, self._month_start)):
@@ -302,7 +320,7 @@ class _Rollup:
         # Ordered by `datetime(ts)`, not by the raw string: SQLite normalizes an
         # ISO-8601 timestamp's offset to UTC there, so a row imported from the
         # old JSONL log with a local offset cannot sort ahead of a newer UTC one.
-        for r in db.query(
+        for r in db.read(
                 """SELECT id, profile_id, ts, model, requested_model, project_id,
                           COALESCE(datetime(ts), '') AS dts FROM (
                        SELECT id, profile_id, ts, model, requested_model, project_id,
@@ -370,14 +388,14 @@ _RANGE_PREFILTER_MARGIN = timedelta(hours=26)
 
 def event_count() -> int:
     """How many events the store holds, counted in SQL."""
-    rows = db.query("SELECT COUNT(*) AS n FROM usage_event")
+    rows = db.read("SELECT COUNT(*) AS n FROM usage_event")
     return int(rows[0]["n"]) if rows else 0
 
 
 def history_begins_at() -> Optional[str]:
     """history_begins() without reading the table: the oldest event's
     timestamp, or None when nothing is recorded."""
-    rows = db.query("SELECT ts FROM usage_event ORDER BY datetime(ts) ASC, id ASC LIMIT 1")
+    rows = db.read("SELECT ts FROM usage_event ORDER BY datetime(ts) ASC, id ASC LIMIT 1")
     return rows[0]["ts"] if rows else None
 
 
@@ -389,20 +407,21 @@ def events_in_last_days(days: int) -> list[UsageEvent]:
     cutoff = (datetime.combine(start, datetime.min.time()).astimezone()
               - _RANGE_PREFILTER_MARGIN).astimezone(timezone.utc).isoformat()
     return [_event_from_row(r) for r in
-            db.query("SELECT * FROM usage_event WHERE ts >= ? ORDER BY id", (cutoff,))]
+            db.read("SELECT * FROM usage_event WHERE ts >= ? ORDER BY id", (cutoff,))]
 
 
 # The columns a pre-aggregated row must agree on before two requests can be
 # folded together. They are exactly the fields the reporting helpers group by,
 # plus the two "is it set at all" flags two of them branch on — fold rows that
 # differ in any of these and a breakdown would move numbers into the wrong
-# bucket. The minute is what bounds the time error: every bucket edge the
-# helpers use (hour, local day, month) falls on a minute boundary.
+# bucket. `bucket_ts` is the minute, or the hour for a long range: every bucket
+# edge the helpers use (hour, local day, month) falls on a minute boundary, and
+# on an hour boundary where local time is whole hours from UTC.
 #
 # No 'utc' modifier: `ts` carries its own offset, so strftime already reads it
 # as UTC. SQLite 3.46.0 to 3.50.x would take a "+00:00" time for local time
 # and shift it a second time.
-_AGGREGATE_KEY = """strftime('%Y-%m-%dT%H:%M:00+00:00', ts),
+_AGGREGATE_KEY = """bucket_ts,
                     profile_id, project_id, model, requested_model,
                     eco_mode, speech_mode,
                     (cost_usd IS NULL), (COALESCE(eco_bytes_saved, 0) = 0)"""
@@ -413,14 +432,20 @@ _AGGREGATE_KEY = """strftime('%Y-%m-%dT%H:%M:00+00:00', ts),
 _PROMPT_TOKENS = "NULLIF(input_tokens + cache_creation_input_tokens + cache_read_input_tokens, 0)"
 
 
-def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None) -> list[UsageEvent]:
+def _whole_hours_from_utc(stamp: str) -> bool:
+    return not _local(stamp).utcoffset() % timedelta(hours=1)
+
+
+def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None,
+                     *, hourly: bool = False) -> list[UsageEvent]:
     """`cutoff_iso` narrows using the index on `ts` (text compare, hence the
     margin its callers add); `exact_cutoff_iso` then decides membership on
     real timestamps, inside SQL, BEFORE the fold. Filtering after the fold
-    would judge a whole minute by its rounded edge."""
+    would judge a whole bucket by its rounded edge."""
     exact = " AND datetime(ts) >= datetime(?)" if exact_cutoff_iso else ""
     params = (cutoff_iso, exact_cutoff_iso) if exact_cutoff_iso else (cutoff_iso,)
-    return [
+    minute = "00" if hourly else "%M"
+    folded = [
         UsageEvent(
             timestamp=r["bucket_ts"], profile_id=r["profile_id"], project_id=r["project_id"],
             model=r["model"], requested_model=r["requested_model"],
@@ -435,8 +460,8 @@ def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None) ->
             eco_split=(r["eco_input"] or 0.0, r["eco_write"] or 0.0, r["eco_read"] or 0.0),
             merged_requests=int(r["merged_requests"]),
         )
-        for r in db.query(
-            f"""SELECT strftime('%Y-%m-%dT%H:%M:00+00:00', ts) AS bucket_ts,
+        for r in db.read(
+            f"""SELECT strftime('%Y-%m-%dT%H:{minute}:00+00:00', ts) AS bucket_ts,
                        profile_id, project_id, model, requested_model, eco_mode, speech_mode,
                        SUM(input_tokens)  AS input_tokens,
                        SUM(output_tokens) AS output_tokens,
@@ -453,26 +478,36 @@ def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None) ->
                  GROUP BY {_AGGREGATE_KEY}
                  ORDER BY bucket_ts""", params)
     ]
+    # The clock may have run differently back then: Lord Howe Island is whole
+    # hours from UTC in summer only.
+    if hourly and not all(map(_whole_hours_from_utc, {row.timestamp for row in folded})):
+        return _aggregated_rows(cutoff_iso, exact_cutoff_iso)
+    return folded
 
 
 def aggregated_since(range_key: str) -> list[UsageEvent]:
-    """The events of `range_key`, folded in SQL into one row per minute per
-    breakdown key — what every chart and breakdown on the Statistics and
-    overview pages is built from.
+    """The events of `range_key`, folded in SQL into one row per minute (per
+    hour from a week up) per breakdown key — what every chart and breakdown on
+    the Statistics and overview pages is built from.
 
     The reporting endpoints run a dozen passes over this list, and the
     overview polls one of them every few seconds. Read as raw events, that
     cost grows with the user's whole history: a busy day writes six figures of
     rows, and a week of them made the summary take seconds. Folding first
-    bounds the list by TIME (minutes in the range x distinct keys) instead,
+    bounds the list by TIME (buckets in the range x distinct keys) instead,
     and every helper reports the same numbers either way — `merged_requests`
     is what carries the request counts through.
     """
     delta = _RANGE_TIMEDELTA.get(range_key)
+    now = datetime.now(timezone.utc)
+    # Not for the short ranges: the oldest bar of their hourly chart begins
+    # inside an hour, at the exact cutoff.
+    hourly = range_key not in ("1h", "1d") and _whole_hours_from_utc(now.isoformat())
     if delta is None:
-        return _aggregated_rows("")
-    exact = datetime.now(timezone.utc) - delta
-    return _aggregated_rows((exact - _RANGE_PREFILTER_MARGIN).isoformat(), exact.isoformat())
+        return _aggregated_rows("", hourly=hourly)
+    exact = now - delta
+    return _aggregated_rows((exact - _RANGE_PREFILTER_MARGIN).isoformat(), exact.isoformat(),
+                            hourly=hourly)
 
 
 def aggregated_in_last_days(days: int) -> list[UsageEvent]:
@@ -492,7 +527,7 @@ def events_since(range_key: str) -> list[UsageEvent]:
         return list_events()
     cutoff = (datetime.now(timezone.utc) - delta - _RANGE_PREFILTER_MARGIN).isoformat()
     candidates = [_event_from_row(r) for r in
-                  db.query("SELECT * FROM usage_event WHERE ts >= ? ORDER BY id", (cutoff,))]
+                  db.read("SELECT * FROM usage_event WHERE ts >= ? ORDER BY id", (cutoff,))]
     return filter_events_since(candidates, range_key)
 
 
@@ -888,17 +923,27 @@ def history_begins(events: list[UsageEvent]) -> Optional[str]:
     return events[0].timestamp if events else None
 
 
-def model_split(events: list[UsageEvent]) -> list[dict]:
+def _token_split(events: list[UsageEvent], field: str) -> list[dict]:
     totals: dict[str, int] = {}
     for e in events:
-        if not e.model:
+        key = getattr(e, field)
+        if not key:
             continue
-        totals[e.model] = totals.get(e.model, 0) + e.input_tokens + e.output_tokens
+        totals[key] = totals.get(key, 0) + e.input_tokens + e.output_tokens
     total = sum(totals.values())
     return [
-        {"model": m, "tokens": t, "percent": round(t / total * 100, 1) if total else 0}
-        for m, t in sorted(totals.items(), key=lambda kv: -kv[1])
+        {field: k, "tokens": t, "percent": round(t / total * 100, 1) if total else 0}
+        for k, t in sorted(totals.items(), key=lambda kv: -kv[1])
     ]
+
+
+def model_split(events: list[UsageEvent]) -> list[dict]:
+    return _token_split(events, "model")
+
+
+def project_split(events: list[UsageEvent]) -> list[dict]:
+    """model_split() by project. Requests no project was found for are left out."""
+    return _token_split(events, "project_id")
 
 
 def hourly_histogram(events: list[UsageEvent]) -> list[int]:

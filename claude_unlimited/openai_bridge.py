@@ -166,8 +166,11 @@ _MODEL_SUBSTITUTION_LOCK = threading.Lock()
 # Matched against the error body, not the status code: the backend answers 400
 # for a rejected model and 400 for a malformed request alike, and retrying the
 # latter on another model would just burn a second request to fail identically.
+# "model" and the reason have to be in one sentence, so a full stop ends the
+# search. The dot in a version (grok-4.5, qwen2.5) is none, one in a lone
+# number (64.0) still is.
 _MODEL_REJECTION_PATTERN = re.compile(
-    r"model[^.]{0,80}?(not supported|not found|does not exist|no longer|"
+    r"model(?:[^.]|[a-z]-?\d+\.(?=\d)){0,80}?(not supported|not found|does not exist|no longer|"
     r"deprecat|retired|unavailable|invalid)"
     r"|(unsupported|unknown|invalid|deprecated)[^.]{0,40}?model"
     r"|model_not_found",
@@ -224,6 +227,18 @@ _CONTEXT_OVERFLOW_PATTERN = re.compile(
 
 def _looks_like_context_overflow(body_text: str) -> bool:
     return bool(_CONTEXT_OVERFLOW_PATTERN.search(body_text))
+
+
+_MEDIA_PATTERN = re.compile(r"image|vision|input_file|file_data|pdf|document", re.IGNORECASE)
+
+
+def _may_be_about_media(status: int, body_text: str) -> bool:
+    """Whether a refusal can be about an image or a file in the request: it
+    names one, or it gives no other reason this module knows."""
+    if status not in (400, 413, 415, 422):
+        return False
+    return bool(_MEDIA_PATTERN.search(body_text)) or not (
+        _looks_like_model_rejection(status, body_text) or _looks_like_context_overflow(body_text))
 
 
 def forget_model_substitutions() -> None:
@@ -578,6 +593,8 @@ def run(profile: Profile, stored_credential: str, body: bytes,
         # uncached on a fan-out of small, same-system requests.
         ids = codex_state.identity_from_prompt(
             target.model, openai_translate._extract_system_text(anthropic_body.get("system")))
+    conversation = ((context.claude_session_id, context.agent_id)
+                    if context and context.claude_session_id else None)
     turn = user_turn_index(anthropic_body)
     turn_token = (codex_state.turn_state(context.claude_session_id, context.agent_id, turn)
                   if ids and context else None)
@@ -588,6 +605,7 @@ def run(profile: Profile, stored_credential: str, body: bytes,
     attempts = [(m, replay_reasoning) for m in candidates]
     effort_fixed: set = set()
     no_access: set = set()   # models this Gemini key was refused
+    without_media = False
     index = 0
     while index < len(attempts):
         model, replay_reasoning = attempts[index]
@@ -596,7 +614,7 @@ def run(profile: Profile, stored_credential: str, body: bytes,
             effort = _EFFORT_SUBSTITUTIONS.get((parts.hostname, model, target.reasoning_effort),
                                                target.reasoning_effort)
         attempt_target = replace(target, model=model, reasoning_effort=effort)
-        lookup = ((lambda anchors, m=model: codex_state.reasoning_for(profile.id, m, anchors))
+        lookup = ((lambda anchors, m=model: codex_state.reasoning_for(profile.id, m, anchors, conversation))
                   if replay_reasoning else None)
         provider_body = fmt.to_provider(
             anthropic_body, attempt_target, reasoning_lookup=lookup,
@@ -606,6 +624,8 @@ def run(profile: Profile, stored_credential: str, body: bytes,
             # (400 invalid-argument), which hits tool-less side calls and Test
             # connection probes. Leave Codex's payload untouched.
             provider_body.pop("tool_choice", None)
+        if without_media:
+            openai_translate.leave_media_out(provider_body)
         payload = json.dumps(provider_body).encode("utf-8")
         headers = backend.build_headers(cred, is_subscription=is_subscription, ids=ids,
                                         turn_state=turn_token, turn_index=turn)
@@ -674,16 +694,24 @@ def run(profile: Profile, stored_credential: str, body: bytes,
             attempts.insert(index, (model, False))
             continue
 
+        # An image or a file this model cannot read. Claude Code sends the
+        # whole history again on every turn, so one refused screenshot would
+        # refuse the rest of the session: retry once with a note in its place.
+        # Checked before the model rejection below, whose wording can match a
+        # refused image too and would move the conversation to another model.
+        if (not without_media and _may_be_about_media(status, text)
+                and openai_translate.leave_media_out(provider_body)):
+            without_media = True
+            attempts.insert(index, (model, replay_reasoning))
+            continue
+
         if backend.kind == "gemini" and gemini_backend.refuses_only_the_model(status, text):
             no_access.add(model)
         if model != candidates[-1] and (model in no_access or _looks_like_model_rejection(status, text)):
             continue
 
-        def _error_chunks(raw: bytes = raw) -> Iterator[bytes]:
-            message = raw.decode("utf-8", errors="replace")[:2000] or f"HTTP {status}"
-            yield json.dumps({"type": "error", "error": {"type": "api_error", "message": message}}).encode("utf-8")
-
-        return OpenAIBridgeResult(status=status, headers=response_headers, body_chunks=_error_chunks(),
+        payload = json.dumps(openai_translate.error_from_answer(status, text)).encode("utf-8")
+        return OpenAIBridgeResult(status=status, headers=response_headers, body_chunks=iter([payload]),
                                   # Refused on every model there is: that is
                                   # the key, so classify it as a bare 403.
                                   error_text=None if no_access.issuperset(candidates) else text)
@@ -697,6 +725,9 @@ def run(profile: Profile, stored_credential: str, body: bytes,
 
     def _translated_chunks() -> Iterator[bytes]:
         translator = fmt.response_stream()
+        stops = anthropic_body.get("stop_sequences")
+        if isinstance(stops, list) and hasattr(translator, "stop_sequences"):   # Gemini has a field for them
+            translator.stop_sequences = [s for s in stops if isinstance(s, str) and s]
         buffer = b""
         terminal_event_seen = False
         try:
@@ -782,7 +813,7 @@ def run(profile: Profile, stored_credential: str, body: bytes,
             # reasoning would precede output Claude Code never kept.
             if terminal_event_seen and served_model and getattr(translator, "reasoning_items", None):
                 codex_state.remember_reasoning(profile.id, served_model, translator.anchors(),
-                                               translator.reasoning_items)
+                                               translator.reasoning_items, conversation)
 
     return OpenAIBridgeResult(status=200, headers=response_headers, body_chunks=_translated_chunks())
 

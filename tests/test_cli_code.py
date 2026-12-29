@@ -1,3 +1,6 @@
+import pytest
+
+from claude_unlimited import cli
 
 
 def test_codex_pinned_session_relabels_the_model_picker(monkeypatch):
@@ -407,9 +410,29 @@ def test_restart_with_the_service_installed_first_stops_a_stray_daemon(monkeypat
     from claude_unlimited import cli
 
     calls = []
+
+    def stop(port):
+        calls.append(("stop", port))
+        return True
+
     monkeypatch.setattr(cli.daemon_installer, "status", lambda: {"installed": True})
-    monkeypatch.setattr(cli, "_stop_running_daemon", lambda port: calls.append(("stop", port)))
+    monkeypatch.setattr(cli, "_stop_running_daemon", stop)
     monkeypatch.setattr(cli.daemon_installer, "start", lambda: calls.append(("service-start",)))
     monkeypatch.setattr(cli, "_probe_health", lambda *a, **k: True)
     assert cli.restart(4317) == 0
     assert calls == [("stop", 4317), ("service-start",)]
+
+
+@pytest.mark.parametrize("command", ["code", "codex", "grok"])
+@pytest.mark.parametrize("given, handed_on", [
+    (["--", "-p", "hi"], ["-p", "hi"]),
+    (["-p", "hi"], ["-p", "hi"]),
+    (["--", "--", "-text"], ["--", "-text"]),
+    (["-p", "--", "-text"], ["-p", "--", "-text"]),
+    (["--"], []),
+])
+def test_the_first_double_dash_ends_our_own_options(monkeypatch, command, given, handed_on):
+    got = []
+    monkeypatch.setattr(cli, command, lambda port, rest, **kw: got.append((rest, kw["profile_arg"])) or 0)
+    assert cli.main([command, "--profile", "X", *given]) == 0
+    assert got == [(handed_on, "X")]

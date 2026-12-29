@@ -1,7 +1,11 @@
+import errno
+import http.client
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -183,6 +187,89 @@ def test_update_credential_rejects_too_short_a_value(running_server):
     assert status == 400
 
 
+@pytest.fixture
+def refusing_disk(running_server, monkeypatch):
+    """Two accounts are saved; every later save of config.json fails with `disk.error`."""
+    base, token = running_server
+    headers = {"X-CSRF-Token": token, "Content-Type": "application/json"}
+
+    class disk:
+        error = errno.ENOSPC
+
+        @staticmethod
+        def request(path, method="GET", body=None):
+            return _request(f"{base}{path.replace('ID', disk.profile_id)}", method, body, headers)
+
+    for name, uuid in (("One", "11111111-1111-4111-8111-111111111111"), ("Two", "22222222-2222-4222-8222-222222222222")):
+        _, body = _request(f"{base}/api/profiles", "POST",
+                           {"name": name, "kind": "oauth", "credential": f"token-of-{name}", "account_uuid": uuid},
+                           headers)
+    disk.profile_id = body["profile"]["id"]
+    write_text = Path.write_text
+
+    def refuse(self, *args, **kwargs):
+        if self.name.startswith("config.json."):
+            raise OSError(disk.error, os.strerror(disk.error), str(self))
+        return write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", refuse)
+    return disk
+
+
+@pytest.mark.parametrize("method, path, body", [
+    ("PATCH", "/api/profiles/ID", {"enabled": False}),
+    ("DELETE", "/api/profiles/ID", None),
+    ("PATCH", "/api/settings", {"return_to_preferred": True}),
+    ("POST", "/api/profiles/ID/credential", {"credential": "another-token"}),
+    ("POST", "/api/profiles", {"name": "Two again", "kind": "oauth", "credential": "another-token",
+                               "account_uuid": "22222222-2222-4222-8222-222222222222"}),
+    ("POST", "/api/reset", {}),
+])
+def test_a_change_the_disk_refuses_is_answered_with_the_reason(refusing_disk, method, path, body):
+    before = [refusing_disk.request(route) for route in ("/api/profiles", "/api/settings")]
+    status, answer = refusing_disk.request(path, method, body)
+    assert (status, answer["error"]) == (500, "not_saved")
+    assert os.strerror(errno.ENOSPC) in answer["message"]
+    assert [refusing_disk.request(route) for route in ("/api/profiles", "/api/settings")] == before
+
+
+@pytest.mark.parametrize("error", [errno.EDQUOT, errno.EROFS, errno.EACCES])
+def test_a_quota_a_read_only_disk_and_a_file_of_another_user_are_named_too(refusing_disk, error):
+    refusing_disk.error = error
+    status, answer = refusing_disk.request("/api/settings", "PATCH", {"return_to_preferred": True})
+    assert (status, answer["error"]) == (500, "not_saved")
+    assert os.strerror(error) in answer["message"]
+
+
+def test_a_broken_connection_is_not_reported_as_a_refused_save(refusing_disk):
+    refusing_disk.error = errno.ECONNRESET
+    with pytest.raises(http.client.RemoteDisconnected):
+        refusing_disk.request("/api/settings", "PATCH", {"return_to_preferred": True})
+
+
+def test_a_failed_read_is_not_reported_as_a_refused_save(refusing_disk, monkeypatch, capsys):
+    def refuse():
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), "config.json")
+    monkeypatch.setattr(daemon, "load_pool", refuse)
+    with pytest.raises(http.client.RemoteDisconnected):
+        refusing_disk.request("/api/settings")
+    assert "PermissionError" in capsys.readouterr().err   # still in the log
+
+
+def test_a_refused_save_adds_nothing_to_a_relayed_answer(running_server, monkeypatch):
+    # The headers of the provider's answer can be out already: a second answer would land inside its body.
+    base, _ = running_server
+
+    def fail_late(self, method, path):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"half an answer")
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    monkeypatch.setattr(daemon._DashboardHandler, "_handle_proxy_request", fail_late)
+    with urllib.request.urlopen(urllib.request.Request(f"{base}/v1/messages", data=b"{}"), timeout=10) as resp:
+        assert resp.read() == b"half an answer"
+
+
 def test_invalid_host_header_is_rejected(running_server):
     base, token = running_server
     status, body = _request(f"{base}/api/profiles", headers={"Host": "evil.example.com"})
@@ -328,9 +415,7 @@ def test_status_exposes_an_unsmoothed_idle_signal(running_server, monkeypatch):
     assert body["serving_now"] == []
 
     gw = daemon._gateway
-    with gw._lock:
-        gw._in_flight.add("p-live")
-        gw._in_flight_since["p-live"] = __import__("time").monotonic()
+    gw._mark_profile_in_use("p-live")
 
     status, body = _request(f"{base}/api/status")
     assert body["serving_now"] == ["p-live"]
@@ -344,9 +429,9 @@ def test_status_idle_signal_ignores_a_leaked_in_flight_slot(running_server):
 
     base, _ = running_server
     gw = daemon._gateway
+    leaked = gw._mark_profile_in_use("p-leaked")
     with gw._lock:
-        gw._in_flight.add("p-leaked")
-        gw._in_flight_since["p-leaked"] = _time.monotonic() - (gw._IN_FLIGHT_MAX_SECONDS + 1)
+        gw._in_flight[leaked][1][0] -= gw._IN_FLIGHT_MAX_SECONDS + 1
         gw._last_active["p-leaked"] = _time.monotonic() - 30.0
 
     status, body = _request(f"{base}/api/status")

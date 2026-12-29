@@ -21,6 +21,8 @@ Security posture:
 
 from __future__ import annotations
 
+import errno
+import http.client
 import ipaddress
 import json
 import os
@@ -37,8 +39,6 @@ import threading
 import time
 import traceback
 
-if platform.system() != "Windows":
-    import resource  # POSIX-only stdlib module, absent on Windows
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -77,6 +77,7 @@ from . import self_launch
 from . import session_tokens
 from . import unsaved_credentials
 from . import updater
+from . import upstream
 from . import usage_history
 from . import config
 from .config import APP_DIR, DEFAULT_SWITCH_THRESHOLD, GROK_ACCOUNTS_DIR, STOP_DRAIN_SECONDS, ensure_app_dir, load_pool, update_settings
@@ -255,21 +256,30 @@ class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
     ]
 
 
-def _memory_mb() -> float:
+def _memory_mb() -> Optional[float]:
+    """What the daemon holds now, not its peak: a peak reads like a leak. None
+    where it cannot be read."""
     if platform.system() == "Windows":
-        # UNVERIFIED on a real Windows machine, like the other Windows
-        # backends. GetProcessMemoryInfo is the documented, dependency-free
-        # (ctypes + psapi.dll) way to read a process's own working set.
+        # GetProcessMemoryInfo is the documented, dependency-free (ctypes +
+        # psapi.dll) way to read a process's own working set.
         counters = _PROCESS_MEMORY_COUNTERS()
         counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        # As a HANDLE: a plain int is passed in 32 bits, which names no process.
+        handle = wintypes.HANDLE(ctypes.windll.kernel32.GetCurrentProcess())
         ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
         return round(counters.WorkingSetSize / (1024 * 1024), 1)
 
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    # macOS reports ru_maxrss in bytes, Linux in KB, per getrusage(2).
-    divisor = 1024 * 1024 if platform.system() == "Darwin" else 1024
-    return round(usage.ru_maxrss / divisor, 1)
+    try:
+        if platform.system() == "Darwin":
+            # UNVERIFIED on a real Mac. No /proc there.
+            rss_kb = subprocess.run(["ps", "-o", "rss=", "-p", str(os.getpid())],
+                                    capture_output=True, text=True, timeout=2).stdout
+        else:
+            status = Path("/proc/self/status").read_text(encoding="utf-8")
+            rss_kb = status.split("VmRSS:")[1].split()[0]
+        return round(int(rss_kb) / 1024, 1)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
 
 
 def _process_stats() -> dict:
@@ -385,7 +395,8 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False, model
     `usage` is this Profile's lifetime {"tokens", "cost_usd"} from
     usage_history.usage_by_profile(). An api-kind Profile has no
     session-based rate-limit window to show, so the Dashboard shows this
-    instead. None reads as "no usage recorded yet", not "unknown".
+    instead. None reads as "no usage recorded yet", not "unknown"; unknown is
+    a "tokens" of None, which the Dashboard shows as a dash.
 
     `in_use_now` (see Gateway.in_flight_ids()) differs from
     current_profile_id in GET /api/status: several Profiles can be in use at
@@ -408,6 +419,7 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False, model
         "monthly_budget_cap": p.monthly_budget_cap,
         "context_window": p.context_window,
         "max_output_tokens": p.max_output_tokens,
+        "health_url": p.health_url,
         "max_concurrency": p.max_concurrency,
         "background_max_concurrency": p.background_max_concurrency,
         "token_threshold": p.token_threshold,
@@ -649,7 +661,7 @@ def _upstream_error_payload(result) -> dict:
     raw = b""
     try:
         raw = b"".join(result.body_chunks or [])
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         pass
     try:
         parsed = json.loads(raw)
@@ -730,6 +742,11 @@ def _note_refused_client(why: str) -> None:
                     meta=f"{why}; {count} refused since the last such entry")
 
 
+# What a save fails with when the disk is full, over quota, mounted read-only or
+# not ours to write. None of them is how a connection fails.
+_NOT_WRITABLE = (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES)
+
+
 class _DashboardHandler(BaseHTTPRequestHandler):
     server_version = "ClaudeUnlimited/0.1"
     _user_checked = False
@@ -790,6 +807,17 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         _note_refused_client(why)
         return True
 
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except OSError as exc:
+            # A change the disk refused, on whichever route: they all save first
+            # and answer after, so nothing has been sent yet.
+            if (exc.errno not in _NOT_WRITABLE or self.command not in ("POST", "PATCH", "DELETE")
+                    or not self.path.startswith("/api/")):
+                raise
+            self._send_json(500, {"error": "not_saved", "message": f"Not saved, or only in part: {exc}"})
+
     def parse_request(self) -> bool:
         # Again here for a connection opened before the setting was turned on.
         if self._refuse_other_user():
@@ -811,6 +839,20 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_store_error(self, exc: db.StoreError) -> None:
+        """The usage store cannot answer. Said, rather than reported as 0:
+        a zero here reads as a day without usage."""
+        self._send_json(503, {"error": "store_unreadable",
+                              "message": f"The usage store cannot be read ({exc})."})
+
+    def _send_report(self, compute) -> None:
+        try:
+            report = _single_flight(self.path, compute)
+        except db.StoreError as exc:
+            self._send_store_error(exc)
+            return
+        self._send_json(200, report)
 
     def _send_raw_json(self, status: int, body: bytes, *, download_name: str | None = None) -> None:
         """Like _send_json, but for an already-serialized byte body (an
@@ -909,6 +951,12 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         token = self.headers.get("X-CSRF-Token", "")
         # compare_digest raises on a non-ASCII str, which is simply a wrong one
         if not token.isascii() or not secrets.compare_digest(token, _CSRF_TOKEN):
+            # The body first: closed over unread bytes, the connection is reset
+            # and the page never sees the answer that makes it reload.
+            try:
+                self._read_body(0)
+            except ValueError:
+                pass
             self._send_json(403, {"error": "csrf", "message": "Missing or invalid X-CSRF-Token header."})
             return False
         return True
@@ -1014,7 +1062,12 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             runtime_map = _gateway.runtime_snapshot()
             # Aggregated in SQL, not by loading the table: the Dashboard polls
             # this once a second and the table grows forever.
-            usage_map = usage_history.totals_by_profile()
+            try:
+                usage_map, last_use = usage_history.totals_by_profile(), usage_history.latest_by_profile()
+            except db.StoreError:
+                # The Profiles are still listed and usable; only their figures are unknown.
+                unknown = {"tokens": None, "cost_usd": None}
+                usage_map, last_use = {p.id: unknown for p in load_pool().profiles}, {}
             in_flight = _gateway.in_flight_ids()
             pool = load_pool()
             items = [_profile_to_public_dict(p, runtime_map.get(p.id), usage_map.get(p.id), p.id in in_flight,
@@ -1022,7 +1075,6 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                      for p in pool.profiles]
             live_agents = _gateway.live_agent_counts()
             on_account = _gateway.agents_on_account_seconds()
-            last_use = usage_history.latest_by_profile()
             now_utc = datetime.now(timezone.utc)
             for item in items:
                 # A disabled account serves nothing, so a leftover pin is not a live agent.
@@ -1191,9 +1243,13 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/usage/projects":
-            counts = project_usage.get_counts()
+            try:
+                counts = project_usage.get_counts()
+                token_totals = usage_history.totals_by_project()
+            except db.StoreError as exc:
+                self._send_store_error(exc)
+                return
             total = sum(counts.values())
-            token_totals = usage_history.totals_by_project()
             items = [
                 {
                     "project_id": pid,
@@ -1271,7 +1327,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     # store did not take their rows.
                     "unsaved": db.unsaved_rows(),
                 }
-            self._send_json(200, _single_flight(self.path, compute))
+            self._send_report(compute)
             return
 
         if path == "/api/usage/summary":
@@ -1302,6 +1358,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 # Profile so the chart never shows a bare internal id.
                 for bucket in by_profile_totals:
                     bucket["profiles"] = {pid: tok for pid, tok in bucket["profiles"].items() if pid in profiles_by_id}
+                project_split = usage_history.project_split(ranged_events)
+                for row in project_split:
+                    row["display_name"] = project_attribution.display_name(row["project_id"])
                 return {
                     "range": range_key,
                     "granularity": granularity,
@@ -1311,13 +1370,14 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     "profile_colors": {pid: p.tag_color for pid, p in profiles_by_id.items() if p.tag_color},
                     "profile_names": {pid: p.name for pid, p in profiles_by_id.items()},
                     "model_split": usage_history.model_split(ranged_events),
+                    "project_split": project_split,
                     "hourly_histogram": usage_history.hourly_histogram(ranged_events),
                     "cost_by_profile": usage_history.cost_by_profile(ranged_events),
                     "total_events": usage_history.event_count(),
                     "pricing_source": pricing.PRICING_SOURCE,
                     "pricing_fetched": pricing.PRICING_FETCHED,
                 }
-            self._send_json(200, _single_flight(self.path, compute))
+            self._send_report(compute)
             return
 
         if path == "/api/activity":
@@ -1522,9 +1582,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             # key or pasted OAuth token without re-adding the Profile.
             profile_id = path.removeprefix("/api/profiles/").removesuffix("/credential")
             if not any(p.id == profile_id for p in profile_repo.list_profiles()):
-                # update_credential() doesn't check this: it would write an
-                # orphaned secret for an unknown id and no-op the config
-                # update. Checked here so an unknown id gets a clear 404.
+                # update_credential() doesn't say so: it only deletes the
+                # secret again. Checked here so an unknown id gets a clear 404.
                 self._send_json(404, {"error": "not_found", "message": "No profile with that id."})
                 return
             try:
@@ -1923,7 +1982,22 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if _wants_event_stream(method, path, body):
             self._serve_with_keepalive(serve)
             return
-        self._write_proxy_result(serve())
+        try:
+            result = serve()
+        except Exception:
+            self._answer_crash()
+            raise
+        self._write_proxy_result(result)
+
+    def _answer_crash(self) -> None:
+        """A request that failed on a bug of ours. A client told nothing sees
+        a dropped connection and blames its network. The caller raises on, so
+        the traceback still reaches the log."""
+        try:
+            self._send_json(500, {"type": "error", "error": {
+                "type": "api_error", "message": "[claude-unlimited] The request failed inside the proxy."}})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _read_cli_request(self, tool: str):
         """What `codex` and `grok` requests have in common: the local
@@ -1999,16 +2073,35 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            chunks, length = result.body_chunks, None
+            content_type = next((v for k, v in result.headers.items() if k.lower() == "content-type"), "")
+            if content_type.startswith("application/json"):
+                # Read to its end before the status goes out: half a JSON document
+                # sent as a 200 looks to the client like the whole answer.
+                try:
+                    chunks = [b"".join(chunks)]
+                except (OSError, http.client.HTTPException) as exc:
+                    activity.record("error", "The provider's answer was cut short", meta=type(exc).__name__)
+                    # An error that was cut short is still that error.
+                    status = result.status if result.status >= 400 else 502
+                    self._send_json(status, {"type": "error", "error": {
+                        "type": "overloaded_error" if status in (503, 529) else "api_error",
+                        "message": "[claude-unlimited] The provider's answer broke off before its end."}},
+                        extra_headers={k: v for k, v in result.headers.items() if k.lower() == "retry-after"})
+                    return
+                length = len(chunks[0])
             self.send_response(result.status)
             for k, v in result.headers.items():
                 if _relayed_header(k):
                     self.send_header(k, v)
             for k, v in _RELAYED_SECURITY_HEADERS.items():
                 self.send_header(k, v)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             try:
-                for chunk in result.body_chunks:
+                for chunk in chunks:
                     self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass  # client disconnected mid-stream
@@ -2051,6 +2144,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         threading.Thread(target=run, daemon=True, name="proxy-keepalive").start()
         if done.wait(_KEEPALIVE_AFTER_SECONDS):
             if "error" in box:
+                self._answer_crash()
                 raise box["error"]
             self._write_proxy_result(box["result"])
             return
@@ -2146,7 +2240,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             try:
                 body = self._read_json_body()
-                if isinstance(body, dict) and body.get("only_my_user") is True and self._reject_lock_out():
+                if not isinstance(body, dict):
+                    raise ValueError("The settings must be a JSON object.")
+                if body.get("only_my_user") is True and self._reject_lock_out():
                     return
                 s = update_settings(**body)
                 if "model_parity" in body or "grok_model_parity" in body or "gemini_model_parity" in body:
@@ -2187,6 +2283,11 @@ class _DaemonHTTPServer(ThreadingHTTPServer):
     The Dashboard, the HUD and `curl | head` all close connections early as a
     matter of course; socketserver's default prints a full traceback to the
     error log for each one, which buries the errors that matter."""
+
+    # Connections the OS holds until the accept loop takes them. socketserver
+    # asks for 5; past that Linux drops a new one, and the client only tries
+    # again a second later. Every request here is a connection of its own.
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -2814,6 +2915,25 @@ def _run_usage_probe_tick() -> None:
         _usage_probe_tick_lock.release()
 
 
+def _run_health_checks() -> None:
+    """One read of each enabled api Profile's health_url, only while the
+    user is active (the usage reads' idle gate). Never raises, and one that
+    fails here does not cost the others their read."""
+    if not _usage_probe.is_active():
+        return
+    try:
+        profiles = load_pool().profiles
+    except Exception:  # noqa: BLE001 - a background courtesy, never a crash
+        return
+    for profile in profiles:
+        if profile.enabled and profile.health_url:
+            try:
+                ok, detail = upstream.check_health(profile.health_url)
+                _gateway.record_health(profile, ok, detail)
+            except Exception:  # noqa: BLE001 - as above
+                pass
+
+
 def _usage_probe_loop() -> None:
     while True:
         woken = _gateway.usage_recheck_wakeup.wait(usage_probe.TICK_SECONDS)
@@ -2827,6 +2947,8 @@ def _usage_probe_loop() -> None:
             except Exception:  # noqa: BLE001
                 pass
         _run_usage_probe_tick()
+        if not woken:  # an early wake-up must not put two health reads close together
+            _run_health_checks()
 
 
 def _update_check_loop() -> None:
@@ -2887,6 +3009,13 @@ def _oauth_refresh_loop() -> None:
         db.write_waiting()   # with no request coming in, nothing else would write them
 
 
+def _warm_usage_rollup() -> None:
+    try:
+        usage_history.totals_by_profile()
+    except db.StoreError:
+        pass  # the next caller asks again, and reports it
+
+
 def run_foreground(host: str = LOOPBACK_HOST, port: int = DEFAULT_PORT) -> None:
     server = make_server(host, port)
     # Before the first request, and before anybody can change ECO's mode.
@@ -2927,7 +3056,7 @@ def run_foreground(host: str = LOOPBACK_HOST, port: int = DEFAULT_PORT) -> None:
     # Build the lifetime-totals rollup now, off the serving threads, so the first
     # Dashboard load after a restart does not pay for the one full pass over the
     # table (usage_history._Rollup).
-    threading.Thread(target=usage_history.totals_by_profile, daemon=True, name="usage-rollup-warm").start()
+    threading.Thread(target=_warm_usage_rollup, daemon=True, name="usage-rollup-warm").start()
     threading.Thread(target=_oauth_refresh_loop, daemon=True).start()
     threading.Thread(target=_update_check_loop, daemon=True).start()
     threading.Thread(target=_usage_probe_loop, daemon=True, name="usage-probe").start()

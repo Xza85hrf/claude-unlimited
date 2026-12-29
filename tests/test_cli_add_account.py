@@ -311,6 +311,76 @@ def test_add_account_deletes_credentials_json_but_keeps_the_login_dir(env, monke
     assert not os.path.exists(os.path.join(login_dir, ".credentials.json"))
 
 
+@pytest.fixture
+def plain_login(env, monkeypatch, tmp_path):
+    """Both logins succeed and write their token file; returns the token files that are left."""
+    monkeypatch.setattr(cli, "CLAUDE_ACCOUNTS_DIR", tmp_path / "claude-accounts")
+    monkeypatch.setattr(cli, "CODEX_ACCOUNTS_DIR", tmp_path / "codex-accounts")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/local/bin/{name}")
+    monkeypatch.setattr(cli, "_prime_via_daemon", lambda profile_id: None)
+
+    def fake_run(cmd, env, **kwargs):
+        if "CODEX_HOME" in env:
+            path = os.path.join(env["CODEX_HOME"], "auth.json")
+            text = '{"tokens": {"access_token": "tok-a", "refresh_token": "ref-a", "account_id": "acct-1"}}'
+        else:
+            path = os.path.join(env["CLAUDE_CONFIG_DIR"], ".credentials.json")
+            text = '{"claudeAiOauth": {"accessToken": "tok-new-long", "refreshToken": "ref-new", "expiresAt": 9999}}'
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return _FakeCompletedProcess(0)
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(anthropic_oauth, "fetch_account_profile", lambda token: _fake_add_account_credentials()[1])
+    return lambda: [p.name for p in tmp_path.glob("*-accounts/*/*") if "tok" in p.read_text(encoding="utf-8")]
+
+
+@pytest.mark.parametrize("add", [cli.add_account, cli.add_codex_account])
+def test_a_login_that_cannot_be_saved_leaves_no_token_file(plain_login, tmp_path, add):
+    (tmp_path / "config.json").write_text("{ damaged")
+    with pytest.raises(ValueError):
+        add()
+    assert plain_login() == []
+
+
+@pytest.mark.parametrize("add", [cli.add_account, cli.add_codex_account])
+def test_the_token_file_is_gone_before_the_daemon_is_asked(plain_login, monkeypatch, add):
+    # That request can take half a minute, and a closed terminal ends the command without cleaning up.
+    left = []
+    monkeypatch.setattr(cli, "_prime_via_daemon", lambda profile_id: left.append(plain_login()))
+    assert add() == 0
+    assert left == [[]]
+
+
+def test_a_reauth_that_fails_drops_the_token_file_and_keeps_the_login_dir(plain_login, monkeypatch, capsys):
+    assert cli.add_account() == 0
+    before = profile_repo.list_profiles()
+    monkeypatch.setattr(cli, "_fetch_live_profiles", lambda host, port: None)
+    monkeypatch.setattr(anthropic_oauth, "fetch_account_profile",
+                        lambda token: _fake_add_account_credentials(account_uuid="uuid-other")[1])
+    assert cli.reauth(cli.DEFAULT_PORT) == 1
+    assert "DIFFERENT account" in capsys.readouterr().err
+    assert plain_login() == []
+    assert os.path.isdir(before[0].claude_config_dir) and profile_repo.list_profiles() == before
+
+
+@pytest.mark.parametrize("folder, kept", [(".claude", True), ("other/../claude-accounts/a1", False)])
+def test_a_cancelled_reauth_deletes_a_token_file_only_in_our_own_folder(plain_login, monkeypatch, tmp_path, folder, kept):
+    import json
+
+    assert cli.add_account() == 0
+    (tmp_path / "other").mkdir()
+    (tmp_path / folder).mkdir()
+    (tmp_path / folder / ".credentials.json").write_text("{}")
+    config = json.loads((tmp_path / "config.json").read_text())
+    config["profiles"][0]["claude_config_dir"] = str(tmp_path / folder)   # by hand; the API refuses the first
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(cli, "_fetch_live_profiles", lambda host, port: None)
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, env, **kwargs: _FakeCompletedProcess(1))
+    assert cli.reauth(cli.DEFAULT_PORT) == 1
+    assert (tmp_path / folder / ".credentials.json").exists() is kept
+
+
 def _jwt(claims):
     import base64
     import json

@@ -12,6 +12,7 @@ import secrets
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import urlsplit
 
 from . import activity, connectors, credential_text, gemini_models, gpt_windows, grok_models, net_scope, oauth_credential, openai_credential, secret_store, unsaved_credentials
 from .openai_models import upgrade_reasoning_effort
@@ -98,6 +99,17 @@ def _validate_server_limits(profile: Profile) -> None:
             f"A context window of {window} tokens leaves too little room for the prompt: {info.budget} "
             f"tokens once {reserve} are kept for the reply, and at least {gpt_windows.MIN_DECLARED_BUDGET} "
             "are needed. Lower max_output_tokens or raise context_window.")
+
+
+def _validate_health_url(profile: Profile) -> None:
+    if not profile.health_url:
+        return
+    if profile.kind != "api":
+        raise ValidationError("health_url applies to API profiles only.")
+    try:
+        net_scope.validate_health_url(profile.health_url, profile.base_url)
+    except net_scope.InvalidUpstreamURL as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def _validate_concurrency(profile: Profile) -> None:
@@ -194,7 +206,7 @@ def _validate_field_types(**changes) -> None:
         if key in changes and not isinstance(changes[key], str):
             raise ValidationError(f"{key} must be a string.")
 
-    for key in ("base_url", "default_model", "force_model", "tag_color", "plan", "codex_model"):
+    for key in ("base_url", "default_model", "force_model", "tag_color", "plan", "codex_model", "health_url"):
         if key in changes and changes[key] is not None and not isinstance(changes[key], str):
             raise ValidationError(f"{key} must be a string, or null.")
 
@@ -224,7 +236,7 @@ def _save_credential(profile_id: str, stored: str) -> None:
     try:
         secret_store.set_token(profile_id, stored)
     except Exception as exc:
-        raise ProfileRepositoryError(f"Could not store credential in Keychain: {exc}") from exc
+        raise ProfileRepositoryError(f"Could not store credential in the OS keystore: {exc}") from exc
 
 
 def _checked_credential(credential) -> str:
@@ -259,22 +271,18 @@ def update_credential(profile_id: str, credential: str, *, refresh_token: Option
     # in-memory state, possibly in another process — notices the fresh
     # credential and clears a stuck AUTH_INVALID state. recover_expired_
     # cooldowns only handles time-based recovery, not this.
-    with CONFIG_LOCK:
-        pool = load_pool()
-        existing = pool.get(profile_id)
-        name = existing.name if existing else profile_id
-        if existing is not None:
-            updated = replace(existing, credential_updated_at=datetime.now(timezone.utc).isoformat())
-            pool.profiles = [updated if p.id == profile_id else p for p in pool.profiles]
-            save_pool(pool)
-
-    activity.record("config", f"{name} credential refreshed")
+    updated = _stamp_credential_updated_at(profile_id)
+    if updated is not None:
+        activity.record("config", f"{updated.name} credential refreshed")
 
 
-def _stamp_credential_updated_at(profile_id: str) -> None:
+def _stamp_credential_updated_at(profile_id: str) -> Optional[Profile]:
     """Shared by update_credential() and update_credential_raw(): both need
     the same Profile.credential_updated_at signal that gateway.py's
-    _sync_snapshot reads, whichever module owns the encoding."""
+    _sync_snapshot reads, whichever module owns the encoding.
+
+    None when there is no such Profile: it can be removed while its login is
+    being renewed, and nothing else would ever delete one stored after that."""
     with CONFIG_LOCK:
         pool = load_pool()
         existing = pool.get(profile_id)
@@ -282,6 +290,19 @@ def _stamp_credential_updated_at(profile_id: str) -> None:
             updated = replace(existing, credential_updated_at=datetime.now(timezone.utc).isoformat())
             pool.profiles = [updated if p.id == profile_id else p for p in pool.profiles]
             save_pool(pool)
+            return updated
+    if was_removed(profile_id):
+        secret_store.delete_token(profile_id)
+    return None
+
+
+def was_removed(profile_id: str) -> bool:
+    """Whether config.json names no such Profile any more. A missing or
+    unreadable one says nothing about it, so that never costs a login."""
+    try:
+        return config_module.CONFIG_FILE.exists() and load_pool().get(profile_id) is None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def update_credential_raw(profile_id: str, encoded_blob: str) -> None:
@@ -314,6 +335,7 @@ def create_profile(
     monthly_budget_cap: Optional[float] = None,
     context_window: Optional[int] = None,
     max_output_tokens: Optional[int] = None,
+    health_url: Optional[str] = None,
     max_concurrency: Optional[int] = None,
     background_max_concurrency: Optional[int] = None,
     token_threshold: Optional[int] = None,
@@ -340,7 +362,7 @@ def create_profile(
     _validate_field_types(
         switch_threshold=switch_threshold, token_threshold=token_threshold,
         monthly_budget_cap=monthly_budget_cap, context_window=context_window,
-        max_output_tokens=max_output_tokens, automatic=automatic,
+        max_output_tokens=max_output_tokens, health_url=health_url, automatic=automatic,
         max_concurrency=max_concurrency, background_max_concurrency=background_max_concurrency,
         default_model=default_model, force_model=force_model, tag_color=tag_color, plan=plan,
         codex_model=codex_model, codex_reasoning_effort=codex_reasoning_effort,
@@ -381,6 +403,7 @@ def create_profile(
         monthly_budget_cap=monthly_budget_cap,
         context_window=context_window,
         max_output_tokens=max_output_tokens,
+        health_url=health_url,
         max_concurrency=max_concurrency,
         background_max_concurrency=background_max_concurrency,
         token_threshold=token_threshold,
@@ -396,6 +419,7 @@ def create_profile(
         token_expires_at=token_expires_at if kind == "oauth" else None,
     )
     _validate_server_limits(profile)
+    _validate_health_url(profile)
     _validate_concurrency(profile)
 
     if credential_already_encoded:
@@ -432,7 +456,7 @@ def create_profile(
             save_pool(pool)
         except Exception as exc:
             secret_store.delete_token(profile.id)
-            raise ProfileRepositoryError(f"Could not save profile metadata, rolled back Keychain entry: {exc}") from exc
+            raise ProfileRepositoryError(f"Could not save profile metadata, rolled back the keystore entry: {exc}") from exc
 
     activity.record("config", f"{profile.name} added", meta=f"kind={profile.kind}")
     _record_released_forced_subagents(released, profile)
@@ -579,7 +603,7 @@ def update_profile(profile_id: str, **changes) -> Profile:
     allowed = {
         "name", "priority", "switch_threshold", "enabled", "automatic",
         "default_model", "force_model", "monthly_budget_cap", "token_threshold", "tag_color", "base_url", "auth_mode", "plan",
-        "context_window", "max_output_tokens",
+        "context_window", "max_output_tokens", "health_url",
         "max_concurrency", "background_max_concurrency",
         "claude_config_dir", "codex_home", "codex_model", "codex_reasoning_effort",
         "forced_for_subagents", "leave_on_fable_limit", "token_expires_at",
@@ -609,9 +633,13 @@ def update_profile(profile_id: str, **changes) -> Profile:
                 "add a new Profile for the other sign-in method.")
 
         updated = replace(existing, **changes)
-        _validate(updated.name, updated.kind, updated.base_url, updated.auth_mode, updated.tag_color)
+        # Only an address that changes is checked: an account saved with a bad
+        # one can still be switched off.
+        new_base_url = updated.base_url if updated.base_url != existing.base_url else None
+        _validate(updated.name, updated.kind, new_base_url, updated.auth_mode, updated.tag_color)
         _validate_effort_for_kind(updated.kind, updated.codex_reasoning_effort)
         _validate_server_limits(updated)
+        _validate_health_url(updated)
         _validate_concurrency(updated)
         released: list[Profile] = []
         if updated.forced_for_subagents:
@@ -623,10 +651,18 @@ def update_profile(profile_id: str, **changes) -> Profile:
             pool.profiles = [updated if p.id == profile_id else p for p in pool.profiles]
         save_pool(pool)
 
-    changed = ", ".join(f"{k}={v}" for k, v in changes.items())
+    changed = ", ".join(f"{k}={_server_of(v) if k == 'base_url' and v else v}" for k, v in changes.items())
     activity.record("config", f"{updated.name} updated", meta=changed)
     _record_released_forced_subagents(released, updated)
     return updated
+
+
+def _server_of(base_url: str) -> str:
+    """A base_url as Activity shows it. An address can carry a key in its
+    path, and an Activity-only export is not encrypted."""
+    parts = urlsplit(base_url)
+    server = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+    return server if base_url.rstrip("/") == server else f"{server}/…"
 
 
 def _renumber_priorities_sequentially(profiles: list[Profile]) -> list[Profile]:
@@ -724,14 +760,24 @@ def reset_all_profiles() -> int:
         pool = load_pool()
         count = len(pool.profiles)
         removed = list(pool.profiles)
-        for p in pool.profiles:
-            secret_store.delete_token(p.id)
         pool.profiles = []
         save_pool(pool)
+    # Credentials deleted last, as delete_profile does: a save that fails
+    # leaves every account with its login. One that cannot be deleted does not
+    # keep the others: no account names them any more, so no second reset would.
+    failed = None
+    for p in removed:
+        try:
+            secret_store.delete_token(p.id)
+        except Exception as exc:  # noqa: BLE001 - raised below
+            failed = exc
+        unsaved_credentials.forget(p.id)
     # Same cleanup delete_profile does, for the same reason: each isolated
     # login directory holds a live refresh token, and "remove everything"
     # that leaves credentials behind has not removed everything.
     for p in removed:
         _remove_isolated_login_artifacts(p)
     activity.record("config", f"All {count} profile(s) removed (reset)")
+    if failed is not None:
+        raise failed
     return count

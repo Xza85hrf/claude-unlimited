@@ -14,13 +14,15 @@ function makeEl(id) {
   const classes = new Set();
   const base = {
     id, dataset: {}, style: { setProperty() {} }, textContent: '', innerHTML: '', value: '',
-    firstChild: { textContent: '' }, children: [],
+    firstChild: { textContent: '' }, children: [], handlers: {},
     classList: {
       add: (c) => classes.add(c), remove: (c) => classes.delete(c),
       toggle: (c, on) => { (on === undefined ? !classes.has(c) : on) ? classes.add(c) : classes.delete(c); },
       contains: (c) => classes.has(c),
     },
-    addEventListener() {}, setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    addEventListener(type, handler) { base.handlers[type] = handler; },
+    attrs: {}, setAttribute(k, v) { base.attrs[k] = String(v); },
+    getAttribute() { return null; }, removeAttribute() {},
     querySelector: () => makeEl('q'), querySelectorAll: () => [], appendChild() {}, remove() {},
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
     replaceChildren() {}, closest: () => null, focus() {}, click() {},
@@ -29,7 +31,7 @@ function makeEl(id) {
 }
 const document = {
   getElementById: (id) => (els[id] = els[id] || makeEl(id)),
-  querySelector: () => ({ content: 'csrf', getAttribute: () => '', addEventListener() {} }),
+  querySelector: () => ({ content: 'csrf', getAttribute: () => '', addEventListener() {}, remove() {} }),
   querySelectorAll: () => [],
   createElement: () => makeEl('created'),
   addEventListener() {}, documentElement: makeEl('html'), body: makeEl('body'),
@@ -46,7 +48,7 @@ const sandbox = {
   MutationObserver: class { observe() {} disconnect() {} }, requestAnimationFrame() {}, AbortController, URLSearchParams, Intl, Date, Math, JSON,
   fetch: async (url, opts = {}) => {
     calls.push({ url, method: opts.method || 'GET', body: opts.body || null });
-    const hit = responses[url];
+    const hit = await responses[url];
     return { ok: !!hit, status: hit ? 200 : 404, json: async () => hit || { error: 'offline' } };
   },
 };
@@ -164,6 +166,51 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   }
   sandbox.showToast = showToast;
 
+  // Every change made on a card, in the table or in the menu of a row: refused, then saved.
+  const key1 = { ...key, id: 'k1', name: 'Key', kind: 'api', token_threshold: 500 };
+  run(`_lastProfiles = ${JSON.stringify([grok, key1])}`);
+  const click = (list, selector, profile) => {
+    const row = { dataset: { id: profile.id }, querySelector: () => ({ textContent: profile.name }) };
+    const control = { classList: { contains: () => false }, closest: () => row };   // `off` is not set: a switch that is on
+    return els[list].handlers.click({ stopPropagation() {}, target: { closest: (s) => (s === selector ? control : null) } });
+  };
+  const inMenu = (profile, action) => {
+    const [pop, item, { createElement }] = [makeEl('menu'), makeEl('item'), document];
+    item.dataset.menuAction = action;
+    pop.querySelectorAll = () => [item];
+    document.createElement = () => pop;
+    run('openProfileKebabMenu')(makeEl('kebab'), profile.id);
+    document.createElement = createElement;
+    return item.handlers.click({ stopPropagation() {} });
+  };
+  const typed = (value, profile) => {
+    sandbox.window.prompt = () => value;
+    return click('profilesTableBody', '[data-action="threshold"]', profile);
+  };
+  const { setLiveHtml } = sandbox;
+  sandbox.setLiveHtml = () => {};
+  out.changes = {};
+  for (const [name, change] of Object.entries({
+    card_switch: () => click('profiles', '.toggle-enabled', grok),
+    table_switch: () => click('profilesTableBody', '.toggle-enabled', grok),
+    menu_switch: () => inMenu(grok, 'toggle'),
+    switch_threshold: () => typed('50', grok),
+    token_limit: () => typed('2000', key1), no_token_limit: () => typed('', key1),
+  })) {
+    out.changes[name] = {};
+    for (const [answer, given] of Object.entries({ refused: undefined, saved: {} })) {
+      Object.assign(responses, { '/api/profiles/g1': given, '/api/profiles/k1': given,
+        '/api/profiles': { profiles: [grok, key1] }, '/api/status': {} });
+      calls.length = 0;
+      const toasts = [];
+      sandbox.showToast = (...args) => toasts.push(args.slice(0, 3));
+      await change().catch(() => {});
+      out.changes[name][answer] = { toasts, sent: calls.filter((c) => c.method === 'PATCH').map((c) => JSON.parse(c.body)),
+        read_again: calls.some((c) => c.method === 'GET') };
+    }
+  }
+  Object.assign(sandbox, { setLiveHtml, showToast });
+
   // One table: the Codex list and the Grok list merge by claude_model.
   responses['/api/codex/model-map'] = {
     mapping: [
@@ -241,9 +288,196 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   };
   await run('loadStats()');
   out.stats_mixed = text(run('_lastLiveHtml.statsBody'));
+  responses[statsUrl] = {
+    totals: mixed, buckets: ['26', '27', '28'].map((day) => ({ date: `2026-12-${day}`, tokens: 100, requests: 1 })),
+    series: [{ kind: 'codex', points: [1, 4, 4.5] }, { kind: 'oauth', points: [2, 1.25, 0] }],
+  };
+  await run('delete _lastLiveHtml.statsBody; loadStats()');
+  out.stats_two_lines = text(run('_lastLiveHtml.statsBody'));
   responses[statsUrl] = { totals: unknown, by_model: [unknown] };
   await run('delete _lastLiveHtml.statsBody; loadStats()');
   out.stats_unpriced = text(run('_lastLiveHtml.statsBody'));
+  responses['/api/service'] = { installed: true, running: true };
+  responses['/api/service/uninstall'] = {};
+  responses['/api/service/install'] = {};
+  const servicePosts = () => calls.filter(({ url, method }) => url.startsWith('/api/service/') && method === 'POST');
+  await run('loadDaemonServiceStatus()');
+  await run('toggleAutostart()');
+  out.autostart = {
+    opened: els.confirmScrim.classList.contains('open'),
+    warning: document.getElementById('confirm_body').textContent,
+    before_confirm: servicePosts(),
+  };
+  await run('submitConfirmModal()');
+  out.autostart.without_word = servicePosts();
+  run('closeConfirmModal()');
+  out.autostart.after_cancel = servicePosts();
+  out.autostart.enabled_after_cancel = !els.autostartToggle.classList.contains('off');
+
+  await run('toggleAutostart()');
+  responses['/api/service'] = { installed: false, running: false };
+  document.getElementById('confirm_input').value = 'STOP';
+  await run('submitConfirmModal()');
+  out.autostart.after_confirm = servicePosts();
+  responses['/api/service'] = { installed: true, running: true };
+  await run('toggleAutostart()');
+  out.autostart.after_enable = servicePosts();
+
+  run('_toasts = []; showToast = (kind, title) => _toasts.push(title)');
+  run("_api = api; api = async (path) => { if (path === '/api/service/uninstall') throw _failure; return _api(path); }");
+  run("_failure = new Error('denied')");
+  await run('setAutostart(false)');
+  out.autostart.refused = run('_toasts');
+  run("_toasts = []; _failure = new TypeError('Failed to fetch')");
+  await run('setAutostart(false)');
+  out.autostart.no_answer = run('_toasts');
+
+  // Each list of the live views: never read, read, refreshes that end badly, one that works again.
+  sandbox.setLiveHtml = (el, html) => { if (el) run('_lastLiveHtml')[el.id] = html; };
+  sandbox.loadStatus = async () => {};
+  const show = (el) => ({ rows: text(run('_lastLiveHtml')[el.id] || ''), above: el.dataset.refreshError ?? null });
+  const event = (id, words) => ({ id, timestamp: `2026-12-26T0${id}:00:00Z`, category: 'session', text: words });
+  const unreadable = { json: async () => JSON.parse('<html>') };   // the page of a proxy in between
+  const left = { json: async () => { throw Object.assign(new Error('left'), { name: 'AbortError' }); } };
+  const { fetch } = sandbox;
+  sandbox.fetch = async (url, opts) => (responses[url]?.json
+    ? { ok: false, status: 502, json: responses[url].json } : fetch(url, opts));
+  const noUsage = { range: '1w', daily_totals: [], daily_totals_by_profile: [], profile_colors: {}, profile_names: {},
+    model_split: [], hourly_histogram: [], cost_by_profile: {} };
+  run('for (const id in _listShows) delete _listShows[id]');   // steps above have read some of them
+  out.lists = {};
+  for (const [id, load, url, answer] of [
+    ['profiles', 'loadProfiles()', '/api/profiles', { profiles: [codex] }],
+    ['profilesTableBody', 'loadProfilesTable()', '/api/profiles', { profiles: [codex] }],
+    ['activityPreview', 'loadActivityPreview()', '/api/activity?limit=8', { events: [event(1, 'Codex A opened')] }],
+    ['projectUsageList', 'loadUsageSummary()', '/api/usage/summary?range=1w',
+      { ...noUsage, project_split: [{ project_id: 'p', display_name: 'Codex A', tokens: 10, percent: 100 }] }],
+    ['activityList', 'loadActivity()', '/api/activity?limit=200', { events: [event(1, 'Codex A opened')] }],
+  ]) {
+    const el = document.getElementById(id);
+    out.lists[id] = {};
+    for (const [step, given] of [['never_read', undefined], ['read', answer], ['left', left],
+      ['failed', undefined], ['unreadable', unreadable], ['read_again', answer]]) {
+      responses[url] = given;
+      await run(load);
+      out.lists[id][step] = show(el);
+    }
+  }
+  // Rows of another filter are not the last known ones of this filter.
+  out.other_rows = {};
+  for (const change of [`_profileSearch = 'work'`, `_profileStatusFilter = 'enabled'`, `_profileSort = 'name'`]) {
+    responses['/api/profiles'] = { profiles: [codex] };
+    await run('loadProfilesTable()');
+    delete responses['/api/profiles'];
+    run(change);
+    await run('loadProfilesTable()');
+    out.other_rows[change] = show(els.profilesTableBody);
+  }
+  const page = { events: Array.from({ length: 200 }, () => event(1, 'Codex A opened')) };
+  const activity = async (step) => {
+    await run(`loadActivity(${step === 'older' ? '{}, true' : ''})`);
+    out.activity[step] = { ...show(els.activityList), older_button: els.activityOlderBtn.style.display };
+  };
+  out.activity = {};
+  Object.assign(responses, { '/api/activity?limit=200': page, '/api/activity?limit=200&before=1': page });
+  await activity('first');
+  await activity('older');
+  delete responses['/api/activity?limit=200'];
+  await activity('failed');
+  run(`_activityFilter = 'error'`);
+  await activity('other_filter');
+  run('_activityFilter = null');
+  await activity('filter_taken_back');
+  // The project card is drawn from the Usage summary, so it follows the chosen period.
+  responses['/api/usage/summary?range=1w'] = {
+    ...noUsage, project_split: [{ project_id: '-a-app', display_name: 'a-app', tokens: 1982, percent: 99.1 }],
+  };
+  await run(`loadUsageSummary()`);
+  out.project_card = text(run(`_lastLiveHtml.projectUsageList`));
+  run(`setLiveHtml = (el, html) => { if (el) _lastLiveHtml[el.id] = html; }`);
+  // Statistics stays open while its figures stay the same: poll ticks before and after another language is chosen.
+  const { querySelector } = document;
+  document.querySelector = () => null;   // no dialog is open
+  sandbox.loadStatus = async () => {};
+  responses[statsUrl] = { totals: mixed, by_model: [mixed] };
+  await run('loadStats()');
+  run(`_currentView = 'stats'; _statsPlot = { destroy() {} }`);   // the chart library is not loaded here
+  const nextTick = async () => {
+    run('delete _lastLiveHtml.statsBody');
+    await run('pollLiveUpdate()');
+    return text(run(`_lastLiveHtml.statsBody || ''`));
+  };
+  out.stats_same_language = await nextTick();
+  await run(`setLanguage('es', { persist: false })`);
+  out.stats_other_language = await nextTick();
+  await run(`setLanguage('en', { persist: false })`);
+  document.querySelector = querySelector;
+  // Two periods chosen quickly, the first one's answer last; then reads that fail.
+  out.periods = {};
+  for (const [page, load, range, body] of [
+    ['stats', 'loadStats', '_statsRange', 'statsBody'], ['summary', 'loadUsageSummary', '_usageRange', 'costRow']]) {
+    const url = (r) => `/api/usage/${page}?range=${r}`;
+    const answer = (r, cost) => ({ range: r, totals: { cost_usd: cost }, daily_totals: [], daily_totals_by_profile: [],
+      profile_colors: {}, profile_names: {}, model_split: [], project_split: [], hourly_histogram: [], cost_by_profile: { k1: cost } });
+    const show = (r) => run(`${range} = '${r}'; ${load}()`);
+    const seen = () => ({ text: text(run(`_lastLiveHtml.${body} || ''`)), busy: document.getElementById(body).attrs['aria-busy'] });
+    const got = out.periods[page] = {};
+    run(`_lastProfiles = [{ id: 'k1', name: 'Key', kind: 'api' }]; delete _lastLiveHtml.${body}`);
+    await show('1h');
+    got.first_failed = seen();
+    let late;
+    responses[url('1y')] = new Promise((resolve) => { late = resolve; });
+    responses[url('1d')] = answer('1d', 7);
+    responses[url('1w')] = answer('1w', 55);
+    await show('1w');
+    const old = show('1y');
+    got.waiting = seen();
+    await show('1d');
+    late(answer('1y', 999));
+    await old;
+    got.late = seen();
+    delete responses[url('1d')];
+    delete responses[url('1m')];
+    await show('1d');
+    got.refresh_failed = seen();
+    responses[url('1d')] = { json: async () => ({ error: 'store_unreadable', message: 'The usage store cannot be read.' }) };
+    await show('1d');
+    got.store_unreadable = seen();
+    await show('1m');
+    got.switch_failed = seen();
+  }
+
+  // Texts that app.js puts together itself, in each language.
+  sandbox.window.location.host = 'cu.test:4317';
+  sandbox.loadProfiles = sandbox.loadProfilesTable = async () => {};
+  const ago = (seconds) => run(`formatPastRelative('${new Date(Date.now() - seconds * 1000).toISOString()}')`);
+  out.texts = {};
+  for (const code of ['en', 'de', 'es', 'ro']) {
+    responses = { [`/api/locales/${code}`]: { strings: JSON.parse(fs.readFileSync(path.join(root, 'locales', `${code}.json`), 'utf8')) } };
+    await run(`setLanguage('${code}', { persist: false })`);
+    const said = out.texts[code] = { times: [300, 3 * 3600, 2 * 86400, 15 * 86400, 40 * 86400, 400 * 86400].map(ago) };
+    await run('checkConnection()');   // /health is not among the answers
+    said.banner = els.connectionBannerSub.textContent;
+    responses['/api/import-claude-code'] = { account: { email: 'a@example.com', org_name: 'Org $&' }, profile: { name: 'A' } };
+    const importing = run('importCurrentLogin()');
+    said.looking = els.importStatus.textContent;
+    await importing;
+    said.imported = els.importStatus.textContent;
+    els.imp_file.files = [];
+    await run('previewImport()');
+    said.no_file = els.imp_error.textContent;
+    els.imp_file.files = ['bundle'];
+    sandbox.FileReader = class { readAsText() { this.onerror(); } };
+    await run('previewImport()');
+    said.unreadable = els.imp_error.textContent;
+    sandbox.FileReader = class { readAsText() { this.result = '{}'; this.onload(); } };
+    responses['/api/import/preview'] = { profiles: [{ name: 'A & B' }, { name: '{n} $&' }], settings_included: true, activity_count: 2 };
+    await run('previewImport()');
+    said.preview = els.imp_preview_body.innerHTML;
+    responses['/api/import/preview'] = { profiles: [], settings_included: false, activity_count: 0 };
+    await run('previewImport()');
+    said.preview_empty = els.imp_preview_body.innerHTML;
+  }
 
   console.log(JSON.stringify(out, null, 2));
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -73,6 +73,12 @@ def _hold(profile_id: str, name: str, spent_refresh_token: str, blob: str, exc: 
             # still on the login the first one replaced.
             replaces |= earlier.replaces
         _held[profile_id] = _Held(blob, frozenset(replaces), name, time.monotonic() + SAVE_RETRY_SECONDS)
+    from . import profiles
+    if profiles.was_removed(profile_id):
+        # While its login was being renewed. No save could end this one, and
+        # until then it would hold off every update and restart.
+        forget(profile_id)
+        return
     if earlier is not None:
         return   # said once, not on every refresh
     # The exception's type only: its text may carry the command it ran.

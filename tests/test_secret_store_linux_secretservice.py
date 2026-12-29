@@ -7,6 +7,7 @@ under the test's own directory.
 """
 
 import os
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,6 +16,7 @@ from claude_unlimited.secret_store import encrypted_file
 from claude_unlimited.secret_store import linux_secretservice as backend
 
 LOCKED = "Cannot create an item in a locked collection"
+TIMEOUT = 60
 writes_the_file = pytest.mark.skipif(os.name == "nt", reason="the file store relies on POSIX file modes")
 
 
@@ -50,6 +52,38 @@ def test_get_token_raises_when_lookup_fails():
          patch.object(backend.subprocess, "run", return_value=_ok(stdout="", returncode=1)):
         with pytest.raises(backend.SecretStoreError):
             backend.get_token("profile-1")
+
+
+@pytest.mark.parametrize("name, call", [
+    ("store", lambda: backend.set_token("profile-1", "secret-token")),
+    ("lookup", lambda: backend.get_token("profile-1")),
+    ("clear", lambda: backend.delete_token("profile-1")),
+])
+def test_every_call_gives_up_on_a_keyring_that_does_not_answer(name, call):
+    with patch.object(backend.shutil, "which", return_value="/usr/bin/secret-tool"), \
+         patch.object(backend.subprocess, "run", return_value=_ok(stdout="x")) as mock_run:
+        call()
+    assert mock_run.call_args.args[0][1] == name
+    assert mock_run.call_args.kwargs["timeout"] == TIMEOUT
+
+
+@pytest.mark.parametrize("name, call", [
+    ("store", lambda: backend.set_token("profile-1", "secret-token")),
+    ("lookup", lambda: backend.get_token("profile-1")),
+])
+def test_a_time_out_is_a_secret_store_error(name, call):
+    waited = subprocess.TimeoutExpired(["secret-tool", name], TIMEOUT)
+    with patch.object(backend.shutil, "which", return_value="/usr/bin/secret-tool"), \
+         patch.object(backend.subprocess, "run", side_effect=waited):
+        with pytest.raises(backend.SecretStoreError, match=f"{TIMEOUT} seconds"):
+            call()
+
+
+def test_a_clear_that_times_out_is_ignored_like_any_failed_clear():
+    waited = subprocess.TimeoutExpired(["secret-tool", "clear"], TIMEOUT)
+    with patch.object(backend.shutil, "which", return_value="/usr/bin/secret-tool"), \
+         patch.object(backend.subprocess, "run", side_effect=waited):
+        backend.delete_token("profile-1")
 
 
 def test_missing_secret_tool_raises_clear_error_not_a_crash():

@@ -5,6 +5,7 @@ from claude_unlimited.observation import (
     ProviderUnavailable,
     QuotaExhausted,
     ShortRateLimit,
+    Unknown,
     UsageSnapshot,
 )
 from claude_unlimited.router import (
@@ -79,6 +80,26 @@ def test_non_automatic_profile_only_chosen_if_already_current():
     assert choose(pool2, NOW).profile_id == "a"
 
 
+def test_an_account_this_request_already_tried_is_not_chosen_again():
+    """It can still be ELIGIBLE after refusing: it reports credits, or its
+    reset time has already passed."""
+    pool = PoolSnapshot(profiles=[rt("a", priority=1), rt("b", priority=2), rt("c", priority=3)],
+                         current_profile_id="a")
+    decision = choose(pool, NOW, exclude=frozenset({"a"}))
+    assert (decision.profile_id, decision.reason) == ("b", "rotated")
+    assert choose(pool, NOW, exclude=frozenset({"a", "b"})).profile_id == "c"
+    decision = choose(pool, NOW, exclude=frozenset({"a", "b", "c"}))
+    assert (decision.profile_id, decision.reason) == (None, "no_eligible_profile")
+
+
+def test_a_tried_account_is_no_way_out_when_the_others_spent_their_fable_week():
+    pool = PoolSnapshot(profiles=[
+        rt("a"), rt("b", leave_on_fable_limit=True, blocked_models=frozenset({"claude-fable-5"}))],
+        current_profile_id="a")
+    decision = choose(pool, NOW, exclude=frozenset({"a"}))
+    assert (decision.profile_id, decision.reason) == ("b", "fable_limit_no_alternative")
+
+
 def test_usage_snapshot_below_threshold_stays_eligible():
     pool = PoolSnapshot(profiles=[rt("a")], current_profile_id="a")
     new_pool = observe(pool, "a", UsageSnapshot(percent=40.0, resets_at=None, confidence="measured"), NOW)
@@ -151,6 +172,18 @@ def test_repeated_failures_with_no_retry_after_escalate_the_cooldown():
 
     pool = observe(pool, "a", ShortRateLimit(retry_after_seconds=None), NOW)
     assert pool.profiles[0].cooldown_until == NOW + timedelta(seconds=30)  # back to the start, not still escalated
+
+
+def test_an_answer_without_usage_figures_starts_the_backoff_over():
+    # An API key never reports usage, so each isolated failure used to count
+    # on from the last one, however many requests were served in between.
+    failure = ProviderUnavailable(retry_after_seconds=None)
+    pool = observe(PoolSnapshot(profiles=[rt("a", kind="api")], current_profile_id="a"), "a", failure, NOW)
+    refused = observe(observe(pool, "a", Unknown(status_code=400), NOW), "a", failure, NOW)
+    assert refused.profiles[0].cooldown_until == NOW + timedelta(seconds=60)
+    served = observe(pool, "a", Unknown(status_code=200), NOW)
+    assert served.profiles[0].cooldown_until == NOW + timedelta(seconds=30)   # a running cooldown is left alone
+    assert observe(served, "a", failure, NOW).profiles[0].cooldown_until == NOW + timedelta(seconds=30)
 
 
 def test_no_retry_after_streak_eventually_hits_the_same_defensive_ceiling():

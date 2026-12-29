@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from claude_unlimited import codex_state, gemini_translate
 from claude_unlimited.openai_models import OpenAIModelTarget
 from claude_unlimited.openai_translate import assemble_message_from_sse
@@ -129,6 +131,30 @@ def test_request_leaves_server_tools_out_and_does_not_force_them():
     out = gemini_translate.anthropic_request_to_gemini({**body, "tools": [web_search]},
                                                        OpenAIModelTarget("model", "none"))
     assert "tools" not in out and "toolConfig" not in out
+
+
+def test_images_and_documents_reach_gemini_from_a_tool_result_and_from_the_user():
+    def media(kind, media_type, data):
+        return {"type": kind, "source": {"type": "base64", "media_type": media_type, "data": data}}
+
+    out = gemini_translate.anthropic_request_to_gemini({"messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "text", "text": "Saved."}, media("image", "image/png", "iVBORw==")]},
+            media("document", "application/pdf", "JVBE"),
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "plain"}},
+        ]},
+    ]}, OpenAIModelTarget("gemini-3.5-flash", "medium"))
+    assert out["contents"][1]["parts"] == [
+        # As text, a 1 MB screenshot was 1.4 million characters of base64.
+        {"functionResponse": {"name": "Read", "response": {
+            "result": "Saved.\n[Attachment 1 (image): it follows the tool results.]"}}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "JVBE"}},
+        {"text": "plain"},
+        {"text": "Attachment 1:"},
+        {"inlineData": {"mimeType": "image/png", "data": "iVBORw=="}},
+    ]
 
 
 def test_request_replays_thought_signature_and_maps_tool_result():
@@ -268,13 +294,43 @@ def test_a_finish_reason_still_closes_the_stream_cleanly():
 
 
 def test_response_translator_maps_max_tokens_and_safety():
-    for reason, expected in (("MAX_TOKENS", "max_tokens"), ("SAFETY", "refusal"), ("RECITATION", "refusal")):
+    for reason, expected in (("MAX_TOKENS", "max_tokens"), ("CONTINUATION", "max_tokens"),
+                             ("SAFETY", "refusal"), ("RECITATION", "refusal")):
         tr = gemini_translate.GeminiResponseTranslator()
         chunks = list(tr.feed({
             "candidates": [{"content": {"role": "model", "parts": [{"text": "x"}]}, "finishReason": reason}],
         }))
         msg = assemble_message_from_sse(iter(chunks))
         assert msg["stop_reason"] == expected
+
+
+@pytest.mark.parametrize("parts", [[], [{"text": "I will write the file now."}]])
+@pytest.mark.parametrize("reason", ["MALFORMED_FUNCTION_CALL", "OTHER", "A_REASON_OF_TOMORROW"])
+def test_an_answer_gemini_broke_off_is_an_error_not_a_finished_reply(reason, parts):
+    # As a clean end_turn the client takes the task for done and stops.
+    tr = gemini_translate.GeminiResponseTranslator()
+    chunks = list(tr.feed({
+        "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": reason}],
+    }))
+    assert tr.finished is True
+    assert list(tr.finish()) == []          # one error, not two
+    names = [name for name, _ in _parse_sse(chunks)]
+    assert names[-1] == "error" and "message_stop" not in names
+    assert names.count("content_block_start") == names.count("content_block_stop")
+    whole = assemble_message_from_sse(iter(chunks))     # what a client without streaming gets
+    assert whole["type"] == "error" and reason in whole["error"]["message"]
+
+
+def test_a_tool_call_that_arrived_whole_is_still_used_when_gemini_broke_off_after_it():
+    tr = gemini_translate.GeminiResponseTranslator()
+    chunks = list(tr.feed({
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "read_file", "args": {"path": "a.txt"}}}]},
+            "finishReason": "MALFORMED_FUNCTION_CALL"}],
+    }))
+    msg = assemble_message_from_sse(iter(chunks))
+    assert msg["stop_reason"] == "tool_use"
+    assert msg["content"][0]["input"] == {"path": "a.txt"}
 
 
 def test_a_schema_with_defs_and_refs_is_inlined_before_the_defs_are_dropped():
@@ -349,6 +405,31 @@ def test_an_unresolvable_ref_is_dropped_rather_than_left_dangling():
     })
     assert "$ref" not in json.dumps(out)
     assert set(out["properties"]) == {"a"}
+
+
+def test_a_text_constant_becomes_the_only_value_of_an_enum():
+    out = gemini_translate._sanitize_schema({
+        "type": "object",
+        "properties": {
+            "kind": {"const": "file", "description": "What it is"},
+            "mode": {"anyOf": [{"type": "string", "const": "read"}, {"type": "string", "const": "write"}]},
+        },
+    })
+    assert out["properties"] == {
+        "kind": {"type": "string", "enum": ["file"], "description": "What it is"},
+        "mode": {"anyOf": [{"type": "string", "enum": ["read"]}, {"type": "string", "enum": ["write"]}]},
+    }
+
+
+def test_a_constant_that_gemini_has_no_enum_for_is_left_out():
+    # An enum holds texts there; an empty text stays out as before.
+    out = gemini_translate._sanitize_schema({
+        "type": "object",
+        "properties": {"version": {"type": "integer", "const": 2}, "suffix": {"type": "string", "const": ""},
+                       "odd": {"type": "integer", "const": "2"}, "bare": {"const": 2}},
+    })
+    assert out["properties"] == {"version": {"type": "integer"}, "suffix": {"type": "string"},
+                                 "odd": {"type": "integer"}, "bare": {}}
 
 
 def test_missing_thought_signature_falls_back_to_skip_validator_on_first_call_only():

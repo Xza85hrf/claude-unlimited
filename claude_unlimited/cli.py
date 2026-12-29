@@ -79,6 +79,11 @@ def _run_tool(argv: list, **kw):
     return subprocess.run([exe, *argv[1:]], **kw)
 
 
+# The daemon is on this computer. urllib's default opener sends a request to it,
+# and the local credential in the answer, through the proxy http_proxy names.
+_open_local = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+
 def _probe_health(host: str, port: int, timeout: float = 1.0) -> bool:
     """True only if something at host:port answers like this daemon's
     /health, not merely that the port is open."""
@@ -93,7 +98,7 @@ def _running_version(host: str, port: int, timeout: float = 1.0) -> Optional[str
     after an install — "is the one that is up the one just installed?" is the
     right one."""
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=timeout) as resp:
+        with _open_local(f"http://{host}:{port}/health", timeout=timeout) as resp:
             body = json.loads(resp.read())
             if isinstance(body, dict) and body.get("status") == "ok":
                 return body.get("version")
@@ -184,10 +189,11 @@ def doctor(port: int = DEFAULT_PORT) -> int:
     if len(on_path) == 2:
         print("CLI launchers: OK — claude-unlimited and cu both on PATH")
     else:
+        # Not a failure: everything works by its full path, and install.sh
+        # registers no service when doctor fails.
         missing = [n for n in ("claude-unlimited", "cu") if n not in on_path]
         print(f"CLI launchers: {', '.join(on_path) or 'none'} on PATH — "
               f"{', '.join(missing)} missing (ensure ~/.local/bin is on your PATH)")
-        ok = False
 
     ok = _check_live_proxy(port) and ok
     # Optional (issue #7): only worth a line when someone could use it.
@@ -297,14 +303,14 @@ def _request_models_refresh(host: str, port: int, timeout: float = 0.5) -> None:
     try:
         req = urllib.request.Request(
             f"http://{host}:{port}/api/models/refresh", data=b"", method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_local(req, timeout=timeout) as resp:
             resp.read()
     except Exception:
         pass
 
 
 def _fetch_placeholder_token(host: str, port: int, timeout: float = 2.0) -> str:
-    with urllib.request.urlopen(f"http://{host}:{port}/api/placeholder-token", timeout=timeout) as resp:
+    with _open_local(f"http://{host}:{port}/api/placeholder-token", timeout=timeout) as resp:
         return json.loads(resp.read())["token"]
 
 
@@ -351,7 +357,7 @@ def _spawn_background_daemon(port: int) -> None:
 
 def _fetch_session_token(host: str, port: int, profile_id: str, timeout: float = 2.0) -> str:
     url = f"http://{host}:{port}/api/session-token?profile_id={urllib.parse.quote(profile_id)}"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with _open_local(url, timeout=timeout) as resp:
         return json.loads(resp.read())["token"]
 
 
@@ -359,7 +365,7 @@ def _fetch_distribute_token(host: str, port: int, timeout: float = 2.0) -> str:
     """A session token meaning "spread this session's branches across
     accounts" — the main agent and each subagent get their own pin."""
     url = f"http://{host}:{port}/api/session-token?mode=distribute"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with _open_local(url, timeout=timeout) as resp:
         return json.loads(resp.read())["token"]
 
 
@@ -582,7 +588,7 @@ def _fetch_parity_labels(host: str, port: int, token: str, timeout: float = 2.0)
         req = urllib.request.Request(
             f"http://{host}:{port}/v1/models",
             headers={"Authorization": f"Bearer {token}", "x-api-key": token})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_local(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
         for entry in data.get("data", []):
             mid = entry.get("id")
@@ -888,6 +894,7 @@ def restart(port: int) -> int:
     the running process keeps serving whatever it started with."""
     _banner()
     service = daemon_installer.status()
+    old_pid = _recorded_pid()
 
     if service["installed"]:
         # A daemon that `cu code` or `start` spawned while the service was
@@ -895,23 +902,33 @@ def restart(port: int) -> int:
         # health probe below would pass against the stale one.
         if _launchd_owns_the_daemon(port, service.get("pid")):
             print(f"Restarting the background service; open answers get up to {STOP_DRAIN_SECONDS} s to finish…")
+            stopped = True   # start() ends it, or raises
         else:
-            _stop_running_daemon(port)
+            stopped = _stop_running_daemon(port)
         try:
             daemon_installer.start()  # atomic stop+start
         except daemon_installer.DaemonInstallerError as exc:
             print(f"Could not restart the service: {exc}", file=sys.stderr)
             return 1
     else:
-        _stop_running_daemon(port)
-        _spawn_background_daemon(port)
+        stopped = _stop_running_daemon(port)
+        if stopped:
+            _spawn_background_daemon(port)
 
-    for _ in range(20):
-        if _probe_health(LOOPBACK_HOST, port, timeout=0.5):
+    for _ in range(20 if stopped or service["installed"] else 0):
+        # Something answered all along: the old daemon, or a new one that the
+        # service manager started at once. A daemon records its pid only after
+        # it got the port, so a new pid there means a new daemon.
+        replaced = stopped or _recorded_pid() not in (None, old_pid)
+        if replaced and _probe_health(LOOPBACK_HOST, port, timeout=0.5):
             print(f"Restarted — http://{LOOPBACK_HOST}:{port}/")
             return 0
         time.sleep(0.5)
 
+    if not stopped and _probe_health(LOOPBACK_HOST, port, timeout=0.5):
+        print(f"Not restarted: the daemon that was already on {LOOPBACK_HOST}:{port} still answers. "
+              "Stop it where it was started, then run `claude-unlimited restart` again.", file=sys.stderr)
+        return 1
     print(f"The daemon did not come back on {LOOPBACK_HOST}:{port}.", file=sys.stderr)
     print("Start it yourself with `claude-unlimited start`.", file=sys.stderr)
     return 1
@@ -1004,14 +1021,15 @@ def _wait_for_stopping_daemon(port: int) -> bool:
     return True
 
 
-def _stop_running_daemon(port: int, timeout: float = 8.0) -> None:
+def _stop_running_daemon(port: int, timeout: float = 8.0) -> bool:
     """Stops a daemon that the service manager does not own.
 
     install.sh starts one detached and `claude-unlimited start` runs one in a
     terminal; neither is a launchd/systemd job, so deregistering the service
     does not touch them and the dashboard keeps answering. Uses the pid the
     daemon records on every start, then confirms the port actually stopped
-    responding rather than assuming the signal worked."""
+    responding rather than assuming the signal worked. False if something
+    still answers there."""
     pid = _recorded_pid()
     if pid:
         for sig in _STOP_SIGNALS:
@@ -1057,8 +1075,9 @@ def _stop_running_daemon(port: int, timeout: float = 8.0) -> None:
         print(f"WARNING: something is still serving {LOOPBACK_HOST}:{port}. "
               "Stop it before the files are removed, or it will keep running "
               "against deleted code.")
-    else:
-        print("Daemon: stopped")
+        return False
+    print("Daemon: stopped")
+    return True
 
 
 def purge(port: int = DEFAULT_PORT, assume_yes: bool = False) -> int:
@@ -1211,6 +1230,28 @@ def _pool_base_url(port: int) -> str:
     a client at the pool — env for the CLI, the desktop app's gateway config —
     goes through here, so they cannot drift apart."""
     return f"http://{LOOPBACK_HOST}:{port}"
+
+
+def _no_proxy_env() -> dict[str, str]:
+    """What keeps a launched program from asking a proxy for the pool's address.
+
+    `claude` with http_proxy set and no exception for this computer sends every
+    request to the proxy, and the daemon never sees one. Both spellings are
+    set, because a program may read only one of them, and what the user listed
+    stays. Empty without a proxy: a no_proxy by itself makes Python programs
+    ignore the proxy settings of macOS and Windows."""
+    if not any(os.environ.get(name) or os.environ.get(name.upper())
+               for name in ("http_proxy", "https_proxy", "all_proxy")):
+        return {}
+    env = {}
+    for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):
+        value = os.environ.get(name) or os.environ.get(other) or ""
+        if value.strip() != "*":  # every host, and only while it stands alone
+            listed = [host.strip() for host in value.split(",")]
+            missing = [host for host in (LOOPBACK_HOST, "localhost") if host not in listed]
+            value = ",".join(filter(None, [value, *missing]))
+        env[name] = value
+    return env
 
 
 def _routing_env(port: int, *, token: Optional[str] = None) -> dict[str, str]:
@@ -1711,6 +1752,7 @@ def desktop(port: int) -> int:
           f"{_pool_base_url(port)}")
     print("(previous configuration backed up — `claude-unlimited desktop --revert` undoes this)")
 
+    os.environ.update(_no_proxy_env())
     launched, why = _launch_desktop_app()
     if not launched:
         print(f"Could not launch the app: {why}", file=sys.stderr)
@@ -1902,6 +1944,7 @@ def code(port: int, claude_args: list[str], profile_arg: Optional[str] = None,
         return 1
 
     os.environ.update(_routing_env(port, token=token))
+    os.environ.update(_no_proxy_env())
     # Lets Claude Code fetch GET /v1/models from the pool. NOTE this alone does
     # NOT surface our parity labels: v2.1.263's picker treats discovery as an
     # availability filter over its OWN hard-coded model table and renders the
@@ -1995,6 +2038,7 @@ def codex(port: int, codex_args: list[str], profile_arg: Optional[str] = None) -
         return 1
 
     os.environ[codex_cli.TOKEN_ENV] = token
+    os.environ.update(_no_proxy_env())
     where = f"pinned to {forced_profile.name}" if forced_profile is not None else "rotating ChatGPT accounts"
     print(f"Routing codex through Claude Unlimited at {LOOPBACK_HOST}:{port}, {where} — launching codex…\n")
     sys.stdout.flush()
@@ -2057,6 +2101,7 @@ def grok(port: int, grok_args: list[str], profile_arg: Optional[str] = None) -> 
     home = grok_cli.home_dir(config_module.APP_DIR)
     grok_cli.seed_home(home)
     os.environ.update(grok_cli.launch_env(port, home, token))
+    os.environ.update(_no_proxy_env())
     where = f"pinned to {forced_profile.name}" if forced_profile is not None else "rotating Grok accounts"
     print(f"Routing grok through Claude Unlimited at {LOOPBACK_HOST}:{port}, {where} — launching grok…\n")
     sys.stdout.flush()
@@ -2250,7 +2295,13 @@ def add_account() -> int:
 
     config_dir = CLAUDE_ACCOUNTS_DIR / secrets.token_hex(8)
     config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _add_account_in(config_dir)
+    finally:
+        _drop_plaintext_login(config_dir, ".credentials.json")
 
+
+def _add_account_in(config_dir: Path) -> int:
     print("Opening your browser to log into the account you want to add — this uses an isolated")
     print("Claude Code session, so it will NOT log out or affect any other account already signed")
     print("into `claude` on this machine.\n")
@@ -2329,7 +2380,13 @@ def add_codex_account() -> int:
 
     config_dir = CODEX_ACCOUNTS_DIR / secrets.token_hex(8)
     config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _add_codex_account_in(config_dir)
+    finally:
+        _drop_plaintext_login(config_dir, "auth.json")
 
+
+def _add_codex_account_in(config_dir: Path) -> int:
     print("Opening your browser to log into the ChatGPT/Codex account you want to add — this uses")
     print("an isolated CODEX_HOME, so it will NOT affect any other Codex login on this machine.\n")
 
@@ -2471,13 +2528,13 @@ def _add_grok_account_in(home: Path, device_auth: bool) -> int:
 
 def _drop_plaintext_login(config_dir: Path, filename: str) -> None:
     """Deletes the plaintext token file a login tool wrote, once its contents
-    are in the OS keystore.
+    are in the OS keystore, and also when they could not be saved.
 
     `codex login` writes auth.json and `claude auth login` writes
     .credentials.json off macOS. Nothing reads either again — requests and
     refreshes use the keystore copy — so keeping them only leaves a live
     refresh token on disk. The directory itself stays: reauth logs in there
-    again. Best-effort: the account is already saved."""
+    again. Best-effort: it must not replace what the command has to say."""
     try:
         (config_dir / filename).unlink(missing_ok=True)
     except OSError:
@@ -2508,7 +2565,7 @@ def _prime_via_daemon(profile_id: str, port: int = DEFAULT_PORT, timeout: float 
     it. Silent and best-effort: no daemon running, or an unreachable account,
     just means the Dashboard fills in on first real use."""
     try:
-        with urllib.request.urlopen(f"http://{LOOPBACK_HOST}:{port}/api/status", timeout=2.0) as resp:
+        with _open_local(f"http://{LOOPBACK_HOST}:{port}/api/status", timeout=2.0) as resp:
             token = json.loads(resp.read()).get("csrf_token")
         if not token:
             return
@@ -2517,7 +2574,7 @@ def _prime_via_daemon(profile_id: str, port: int = DEFAULT_PORT, timeout: float 
             data=b"{}", method="POST",
             headers={"Content-Type": "application/json", "X-CSRF-Token": token},
         )
-        urllib.request.urlopen(req, timeout=timeout).read()
+        _open_local(req, timeout=timeout).read()
     except Exception:  # noqa: BLE001 - priming never blocks adding an account
         return
 
@@ -2527,7 +2584,7 @@ def _fetch_live_profiles(host: str, port: int, timeout: float = 2.0) -> Optional
     None if it isn't reachable, so reauth() can fall back to listing every
     OAuth Profile from config instead of blocking."""
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/api/profiles", timeout=timeout) as resp:
+        with _open_local(f"http://{host}:{port}/api/profiles", timeout=timeout) as resp:
             return json.loads(resp.read())["profiles"]
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError):
         return None
@@ -2631,7 +2688,16 @@ def reauth(port: int) -> int:
     config_dir = (Path(target.claude_config_dir) if target.claude_config_dir
                   else CLAUDE_ACCOUNTS_DIR / secrets.token_hex(8))
     config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _reauth_in(target, config_dir, fresh_dir)
+    finally:
+        # Another folder, set by hand in config.json, can hold a login of the
+        # user's own.
+        if CLAUDE_ACCOUNTS_DIR.resolve() in config_dir.resolve().parents:
+            _drop_plaintext_login(config_dir, ".credentials.json")
 
+
+def _reauth_in(target, config_dir: Path, fresh_dir: bool) -> int:
     print("Opening your browser to log back into this account — this uses an isolated")
     print("Claude Code session, so it will NOT log out or affect any other account already signed")
     print("into `claude` on this machine.\n")
@@ -2678,7 +2744,6 @@ def reauth(port: int) -> int:
             _discard_login_dir(config_dir, claude=True)
         return 1
 
-    _drop_plaintext_login(config_dir, ".credentials.json")
     print(f"\n{profile.name} is re-authenticated — the daemon will pick it back up automatically.")
     return 0
 
@@ -2742,7 +2807,7 @@ def main(argv=None) -> int:
     sub.add_parser("grok-token", help=argparse.SUPPRESS)   # run by the launched grok, not by a person
     install_p = sub.add_parser("install", help="register the daemon to start automatically on login")
     install_p.add_argument("--port", type=int, default=DEFAULT_PORT)
-    sub.add_parser("uninstall", help="stop the daemon from starting automatically on login")
+    sub.add_parser("uninstall", help="stop the background daemon and no longer start it on login")
     sub.add_parser("service-start", help="start the installed background daemon now")
     sub.add_parser("service-stop", help="stop the installed background daemon")
     hud_p = sub.add_parser("hud", help="install, check or remove the macOS HUD (it installs itself by default)")
@@ -2760,6 +2825,10 @@ def main(argv=None) -> int:
     purge_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
 
     args, unknown = parser.parse_known_args(argv)
+    # The first "--" ends our own options. Handed on, it made plain text of
+    # every option behind it: `cu code -- -p hi` asked claude "-p hi".
+    if unknown[:1] == ["--"]:
+        unknown = unknown[1:]
     if args.cmd == "start":
         return start(args.port)
     if args.cmd == "status":

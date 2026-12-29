@@ -282,6 +282,44 @@ def test_service_stop_failure(monkeypatch, capsys):
     assert cli.main(["service-stop"]) == 1
 
 
+@pytest.mark.parametrize(("installed", "after", "expected"), [
+    (False, 4242, 1),
+    (True, 4242, 1),
+    (True, None, 1),
+    (True, 4243, 0),
+])
+def test_restart_when_the_previous_daemon_cannot_be_stopped(
+        monkeypatch, tmp_path, capsys, installed, after, expected):
+    monkeypatch.setattr(cli.Path, "home", staticmethod(lambda: tmp_path))
+    pid_file = tmp_path / ".claude-unlimited" / "daemon.pid"
+    pid_file.parent.mkdir()
+    pid_file.write_text("4242", encoding="utf-8")
+
+    def deny_signal(pid, sig):
+        raise PermissionError
+
+    def start_service():
+        if after is None:
+            pid_file.unlink()
+        else:
+            pid_file.write_text(str(after), encoding="utf-8")
+
+    monkeypatch.setattr(cli.os, "kill", deny_signal)
+    monkeypatch.setattr(cli, "_pids_listening_on", lambda port: [])
+    monkeypatch.setattr(cli, "_probe_health", lambda *a, **k: True)
+    monkeypatch.setattr(cli.time, "sleep", lambda delay: None)
+    monkeypatch.setattr(daemon_installer, "status", lambda: {"installed": installed})
+    monkeypatch.setattr(daemon_installer, "start", start_service)
+    spawned = []
+    monkeypatch.setattr(cli, "_spawn_background_daemon", spawned.append)
+
+    assert cli.restart(cli.DEFAULT_PORT) == expected
+    captured = capsys.readouterr()
+    assert not spawned   # it could not get the port
+    assert ("Restarted" in captured.out) == (expected == 0)
+    assert ("Not restarted" in captured.err) == (expected == 1)
+
+
 def test_purge_refuses_without_confirmation_when_not_interactive(monkeypatch, capsys):
     """Deleting credentials and config is irreversible, so a piped invocation
     must not proceed silently."""
@@ -572,7 +610,7 @@ def test_restart_leaves_the_stop_to_launchd_when_the_daemon_is_its_own(
     monkeypatch.setattr(cli.daemon_installer, "status", lambda: {"installed": True, "pid": 41})
     monkeypatch.setattr(cli, "_recorded_pid", lambda: recorded)
     monkeypatch.setattr(cli, "_pids_listening_on", lambda port: listening)
-    monkeypatch.setattr(cli, "_stop_running_daemon", lambda port: calls.append("stop"))
+    monkeypatch.setattr(cli, "_stop_running_daemon", lambda port: calls.append("stop") or True)
     monkeypatch.setattr(cli.daemon_installer, "start", lambda: calls.append("service start"))
     monkeypatch.setattr(cli, "_probe_health", lambda *a, **k: True)
     assert cli.restart(4317) == 0

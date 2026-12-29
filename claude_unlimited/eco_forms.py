@@ -36,6 +36,7 @@ CURRENT = max(FORMS)
 RAW = "raw"
 _BEGUN = "begun"       # the line that names the mode the file was begun under
 _KEEP = 300_000        # lines, the newest: 7 MB on disk
+_SPARE = 30_000        # so many more before a running daemon trims: it writes the whole file anew
 _UNTOUCHED = 100_000
 
 _lock = threading.Lock()
@@ -97,6 +98,18 @@ def _save(target: Path) -> None:
     _unsaved[target] = {}
 
 
+def _trim(target: Path) -> None:
+    """_load trims, so a start always did. A daemon that runs for months gets
+    here instead."""
+    if len(_kept[target]) <= _KEEP + _SPARE or _unsaved.get(target):
+        return
+    newest = _load(target)
+    if target in _unread:
+        _unread.discard(target)   # what this process knows is still whole; with the next choice again
+    else:
+        _kept[target] = newest
+
+
 def _file(target: Path, tier: str) -> dict[str, str]:
     if target not in _kept or target in _unread:
         _kept[target] = {**_load(target), **_kept.get(target, {})}
@@ -138,6 +151,7 @@ def form_of(key: str, gone_past: bool, tier: str) -> str:
             form = _name(1, kept[_BEGUN]) if gone_past and target not in _unread else _name(CURRENT, tier)
             kept[key] = _unsaved.setdefault(target, {})[key] = form
         _save(target)
+        _trim(target)
         return form
 
 

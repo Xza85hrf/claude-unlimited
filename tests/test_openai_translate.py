@@ -84,6 +84,76 @@ def test_tool_result_with_structured_content_blocks_joins_text_parts():
     assert out["input"][0]["output"] == "line one\nline two"
 
 
+def _tool_results(*results) -> dict:
+    return {"messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": f"call_{n}", **result} for n, result in enumerate(results, 1)]}]}
+
+
+def test_a_tool_search_says_which_tools_it_loaded():
+    found = [{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "tool_reference", "tool_name": "Lookup"}]
+    item, = anthropic_request_to_openai(_tool_results({"content": found}), TARGET)["input"]
+    assert [json.loads(line) for line in item["output"].splitlines()] == found
+
+
+PNG = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+PDF = {"type": "document", "title": "Report", "source": {
+    "type": "base64", "media_type": "application/pdf", "data": "JVBE"}}
+
+
+def test_an_image_in_a_tool_result_follows_the_results_as_user_input():
+    # Claude Code reads an image file, and every browser tool returns a
+    # screenshot, as a tool result. It used to become an empty string.
+    body = _tool_results({"content": [{"type": "text", "text": "Saved."}, PNG]}, {"content": "total 0"})
+    out = anthropic_request_to_openai(body, TARGET)
+    assert out["input"] == [
+        {"type": "function_call_output", "call_id": "call_1",
+         "output": "Saved.\n[Attachment 1 (image): it follows the tool results.]"},
+        {"type": "function_call_output", "call_id": "call_2", "output": "total 0"},
+        {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Attachment 1:"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+        ]},
+    ]
+
+
+def test_a_pdf_in_a_tool_result_becomes_an_input_file():
+    out = anthropic_request_to_openai(_tool_results({"content": [PNG]}, {"content": [PDF]}), TARGET)
+    assert out["input"][1]["output"] == "[Attachment 2 (document): it follows the tool results.]"
+    assert out["input"][2]["content"][2:] == [
+        {"type": "input_text", "text": "Attachment 2:"},
+        {"type": "input_file", "filename": "Report.pdf", "file_data": "data:application/pdf;base64,JVBE"},
+    ]
+
+
+@pytest.mark.parametrize("source,expected", [
+    ({"type": "base64", "media_type": "application/pdf", "data": "JVBE"},
+     [{"type": "input_file", "filename": "notes.pdf", "file_data": "data:application/pdf;base64,JVBE"}]),
+    ({"type": "url", "url": "https://example.com/a.pdf"},
+     [{"type": "input_file", "file_url": "https://example.com/a.pdf"}]),
+    ({"type": "text", "media_type": "text/plain", "data": "plain"},
+     [{"type": "input_text", "text": "[Document: notes.pdf]\nplain"}]),
+    ({"type": "content", "content": "plain"},
+     [{"type": "input_text", "text": "[Document: notes.pdf]\nplain"}]),
+    ({"type": "content", "content": [{"type": "text", "text": "page 1"}, PNG]},
+     [{"type": "input_text", "text": "page 1"},
+      {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]),
+    ({"type": "file", "file_id": "file_1"},
+     [{"type": "input_text", "text": "[document omitted — unrecognized source shape]"}]),
+])
+def test_an_attached_document_is_passed_on(source, expected):
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "document", "title": "notes.pdf", "source": source}]}]}
+    assert anthropic_request_to_openai(body, TARGET)["input"] == [
+        {"type": "message", "role": "user", "content": expected}]
+
+
+@pytest.mark.parametrize("content,expected", [
+    ("exit code 1", "The tool call failed:\nexit code 1"), (None, "The tool call failed.")])
+def test_a_failed_tool_call_says_so(content, expected):
+    out = anthropic_request_to_openai(_tool_results({"content": content, "is_error": True}), TARGET)
+    assert out["input"][0]["output"] == expected
+
+
 def test_base64_image_block_becomes_a_data_uri_input_image():
     body = {"messages": [{
         "role": "user",
@@ -459,6 +529,54 @@ def _done(index: int, **item) -> dict:
 
 def _message(events: list[dict]) -> dict:
     return openai_translate.assemble_message_from_sse(f"data: {json.dumps(e)}\n\n".encode() for e in events)
+
+
+def test_stop_sequence_split_between_deltas_is_held_back():
+    translator = ResponseTranslator(stop_sequences=["<end>"])
+    start = list(translator.feed({"type": "response.created"}))
+    start += translator.feed({"type": "response.output_item.added", "output_index": 0,
+                              "item": {"type": "message"}})
+    first = list(translator.feed({"type": "response.output_text.delta", "delta": "answer<en"}))
+    assert _events(first)[-1]["delta"]["text"] == "answer"
+    assert list(translator.feed(_call(1, "lookup"))) == []
+    assert list(translator.feed(_arguments(1, '{}'))) == []
+    last = list(translator.feed({"type": "response.output_text.delta", "delta": "d> more"}))
+    assert [e["type"] for e in _events(last)] == ["content_block_stop"]
+    assert list(translator.feed(_call(2, "lookup"))) == []
+    last += translator.feed({"type": "response.completed", "response": {"usage": {"output_tokens": 9}}})
+    message = _message(_events(start + first + last))
+    assert message["content"] == [{"type": "text", "text": "answer"}]
+    assert message["stop_reason"] == "stop_sequence"
+    assert message["stop_sequence"] == "<end>"
+    assert message["usage"]["output_tokens"] == 9
+    assert _events(last)[-1]["type"] == "message_stop"
+
+
+@pytest.mark.parametrize("item_done", [False, True])
+def test_partial_stop_sequence_is_flushed_at_the_end_of_the_block(item_done):
+    translator = ResponseTranslator(stop_sequences=["<end>"])
+    out = list(translator.feed({"type": "response.created"}))
+    out += translator.feed({"type": "response.output_item.added", "item": {"type": "message"}})
+    out += translator.feed({"type": "response.output_text.delta", "delta": "answer<en"})
+    if item_done:
+        out += translator.feed({"type": "response.output_item.done", "item": {"type": "message"}})
+    out += translator.feed({"type": "response.completed"})
+    message = _message(_events(out))
+    assert message["content"] == [{"type": "text", "text": "answer<en"}]
+    assert message["stop_reason"] == "end_turn"
+    assert message["stop_sequence"] is None
+
+
+def test_stop_at_start_of_text_on_finished_item_needs_no_content_block():
+    translator = ResponseTranslator(stop_sequences=["<later>", "<first>"])
+    out = list(translator.feed({"type": "response.created"}))
+    out += translator.feed({"type": "response.output_item.done", "item": {
+        "type": "message", "content": [{"type": "output_text", "text": "<first>more<later>"}],
+    }})
+    out += translator.finish()
+    events = _events(out)
+    assert [e["type"] for e in events] == ["message_start", "message_delta", "message_stop"]
+    assert events[1]["delta"] == {"stop_reason": "stop_sequence", "stop_sequence": "<first>"}
 
 
 def test_parallel_tool_calls_that_arrive_mixed_are_kept_apart():

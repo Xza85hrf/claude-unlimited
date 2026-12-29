@@ -80,7 +80,7 @@ def _post_json_via_curl(url: str, payload: bytes, timeout: float,
     try:
         try:
             proc = subprocess.run(
-                ["curl", "-sS", "-X", "POST", url,
+                ["curl", "-q", "-sS", "-X", "POST", url,  # -q first: no ~/.curlrc, see oauth_login.py
                  *header_args,
                  "--data-binary", "@-",
                  "-D", header_path,

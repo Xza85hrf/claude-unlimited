@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from claude_unlimited.config import Profile
 from claude_unlimited.proxy import (
     ANTHROPIC_DEFAULT_BASE_URL,
@@ -112,6 +114,41 @@ def test_account_uuid_not_rewritten_for_api_kind_profiles():
     body = json.dumps({"metadata": {"user_id": inner}}).encode()
     req = build_upstream_request(p, "tok", "POST", "/v1/messages", {}, body)
     assert req.body == body  # untouched — api-kind has no account_uuid concept
+
+
+IDS = {"device_id": "dev-1", "account_uuid": "acct-1", "session_id": "ses-1"}
+
+
+def _ids_body(user_id):
+    return json.dumps({"model": "m", "metadata": {"user_id": user_id, "other": 1}, "messages": []}).encode()
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages?beta=true", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize("base_url", ["https://openrouter.ai/api", "http://127.0.0.1:5566", "https://notanthropic.com"])
+def test_another_provider_gets_neither_the_account_nor_the_device_id(base_url, path):
+    req = build_upstream_request(api_profile(base_url=base_url), "tok", "POST", path, {}, _ids_body(json.dumps(IDS)))
+    sent = json.loads(req.body)
+    assert json.loads(sent["metadata"].pop("user_id")) == {"session_id": "ses-1"}
+    assert sent == {"model": "m", "metadata": {"other": 1}, "messages": []}
+    assert b"acct-1" not in req.body and b"dev-1" not in req.body
+    assert req.headers["Content-Length"] == str(len(req.body))
+
+
+@pytest.mark.parametrize("profile", [
+    api_profile(), api_profile(base_url=""), api_profile(base_url="https://api.anthropic.com"),
+    api_profile(base_url="https://API.Anthropic.com/")])
+def test_an_api_account_at_anthropic_keeps_every_id(profile):
+    body = _ids_body(json.dumps(IDS))
+    assert build_upstream_request(profile, "tok", "POST", "/v1/messages", {}, body).body == body
+
+
+@pytest.mark.parametrize("body", [
+    _ids_body("user_device_id_account_uuid"), _ids_body(json.dumps(["account_uuid"])), _ids_body(json.dumps({"session_id": "device_id"})),
+    _ids_body({"device_id": "dev-1"}), _ids_body(None), _ids_body("[" * 100_000 + "device_id"),
+    b'{"metadata": "device_id"}', b'["device_id"]', b'{"device_id"', b"\xff device_id", b""])
+def test_a_user_id_in_any_other_form_is_passed_on_as_it_came(body):
+    req = build_upstream_request(api_profile(base_url="https://openrouter.ai/api"), "tok", "POST", "/v1/messages", {}, body)
+    assert req.body == body
 
 
 def test_account_uuid_rewrite_skipped_outside_v1_messages_path():
@@ -304,8 +341,6 @@ def test_claude_effort_passthrough_on_a_non_json_body():
 # upstream.py refuses to SEND to one. They read the same module so a Profile
 # can never be accepted and then rejected at request time.
 
-import pytest
-
 from claude_unlimited import net_scope, upstream
 from claude_unlimited.proxy import UpstreamRequest
 
@@ -490,3 +525,86 @@ def test_cookies_proxy_credentials_and_our_own_marker_stay_here():
     for profile in (oauth_profile(), api_profile(base_url="https://gateway.example")):
         sent = build_upstream_request(profile, "sk-key-0001", "POST", "/v1/messages", {**ours, **theirs}, b"{}").headers
         assert not set(ours) & set(sent) and theirs.items() <= sent.items()
+
+
+# ---- answers the provider breaks off ---------------------------------------
+
+_BEGUN = (b'event: message_start\ndata: {"type":"message_start","message":{"stop_reason":null}}\n\n'
+          b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"half an ans"}}\n\n')
+_ENDED = (b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+          b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+_HALF_EVENT = b'event: content_block_delta\ndata: {"type":"content_blo'
+
+
+def _relayed(raw_response: bytes) -> bytes:
+    """What the relay yields for one raw HTTP response that the server sends
+    before it closes the connection."""
+    import socket
+    import threading
+
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            request = b""
+            while not request.endswith(b"\r\n\r\n{}"):   # closing on unread bytes resets the connection
+                request += conn.recv(65536)
+            conn.sendall(raw_response)
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        resp = upstream.send(UpstreamRequest(
+            method="POST", url=f"http://127.0.0.1:{listener.getsockname()[1]}/v1/messages",
+            headers={}, body=b"{}", allow_http=True), timeout=5)
+        try:
+            return b"".join(resp.body_chunks)
+        finally:
+            resp.connection.close()
+    finally:
+        listener.close()
+
+
+def _response(framing: str, body: bytes, content_type: str = "text/event-stream") -> bytes:
+    head = f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n".encode()
+    if framing == "chunked":
+        return head + b"Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n" % (len(body), body)   # no last chunk
+    if framing == "length":
+        return head + b"Content-Length: %d\r\n\r\n%s" % (len(body) + 500, body)
+    return head + b"Connection: close\r\n\r\n" + body
+
+
+@pytest.mark.parametrize("framing", ["chunked", "length", "until close"])
+def test_a_stream_that_breaks_off_ends_with_an_error_event(framing):
+    """The client got its 200 and half an answer, and then nothing: no
+    message_stop, and no word that the rest is missing."""
+    import json
+    out = _relayed(_response(framing, _BEGUN + _HALF_EVENT))
+    assert out.startswith(_BEGUN)
+    # The unfinished event is dropped: glued to it, the error would be no event.
+    event, data = out[len(_BEGUN):].decode().strip().split("\n")
+    assert event == "event: error"
+    payload = json.loads(data.removeprefix("data: "))
+    assert (payload["type"], payload["error"]["type"]) == ("error", "api_error")
+    assert "before the answer was complete" in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("framing", ["chunked", "length", "until close"])
+@pytest.mark.parametrize("body", [
+    _BEGUN + _ENDED,
+    (_BEGUN + _ENDED).replace(b"\n", b"\r\n"),
+    _BEGUN + _ENDED[:-1],                                # the last blank line is missing
+    _BEGUN + b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n',
+])
+def test_a_stream_that_is_whole_is_relayed_byte_for_byte(framing, body):
+    assert _relayed(_response(framing, body)) == body
+
+
+def test_a_text_that_quotes_the_end_of_a_stream_does_not_end_it():
+    quoted = b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"{\\"type\\":\\"message_stop\\"}"}}\n\n'
+    assert b"event: error" in _relayed(_response("until close", _BEGUN + quoted))
+
+
+def test_a_json_body_shorter_than_announced_raises():
+    with pytest.raises(upstream.http.client.IncompleteRead):
+        _relayed(_response("length", b'{"content": [{"ty', "application/json"))

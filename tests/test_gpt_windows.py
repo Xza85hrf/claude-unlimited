@@ -121,6 +121,21 @@ def test_an_image_costs_its_flat_tile_charge_not_its_base64():
     assert estimate - gw.estimate_input_tokens(plain, plain_parsed) < gw.IMAGE_TOKENS + 200
 
 
+@pytest.mark.parametrize("wrap", [
+    lambda image: {"type": "tool_result", "tool_use_id": "t1", "content": [image]},
+    lambda image: {"type": "document", "source": {"type": "content", "content": [image]}},
+])
+def test_an_image_costs_the_same_wherever_it_sits(wrap):
+    """Claude Code reads an image file, and gets every browser screenshot, as
+    a tool result."""
+    _, parsed = _body("hello", images=1, image_bytes=1_400_000)
+    content = parsed["messages"][0]["content"]
+    content[1] = wrap(content[1])
+    body = json.dumps(parsed).encode()
+    assert gw.estimate_input_tokens(body, parsed) == (
+        -(-(len(body) - 1_400_000) // 3) + gw.IMAGE_TOKENS + gw.FIXED_OVERHEAD)
+
+
 def test_a_tiny_image_never_counts_for_more_than_its_bytes():
     """Keeps the estimate monotone in body size, which is what makes the
     stage-1 byte floor exact."""

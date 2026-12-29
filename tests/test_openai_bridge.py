@@ -172,6 +172,42 @@ def test_only_a_model_of_the_provider_is_replaced_on_the_users_own_server(monkey
     assert (len(conns), result.status) == (tries, 404 if tries == 1 else 200)
 
 
+@pytest.mark.parametrize("kind, model, status, body", [
+    ("gemini", "gemini-3.8-flash", 404, {"error": {"code": 404, "status": "NOT_FOUND", "message":
+        "models/gemini-3.8-flash is not found for API version v1beta, or is not supported for generateContent."}}),
+    ("grok", "grok-4.5", 404, {"code": "not-found", "error":
+        "The model grok-4.5 does not exist or your team does not have access to it."}),
+    ("codex", "gpt-6.1-sol", 400, {"error": {"message": "The model gpt-6.1-sol has been retired."}}),
+    ("codex", "some-vendor/big-v12.5:free", 404, {"error": {"message":
+        "The model `some-vendor/big-v12.5:free` is no longer served."}}),
+])
+def test_a_refused_model_with_a_dot_in_its_name_falls_back(monkeypatch, kind, model, status, body):
+    conns = _install_fake_connections(monkeypatch, [FakeHTTPResponse(status, {}, json.dumps(body).encode()), _ok()])
+    profile = _subscription_profile(kind=kind, auth_mode="api_key", codex_model=model)
+
+    result = run(profile, _cred(), b'{"messages": [{"role": "user", "content": "hi"}]}')
+    list(result.body_chunks)
+
+    assert (result.status, len(conns)) == (200, 2)
+
+
+@pytest.mark.parametrize("message", [
+    "Bad request for model grok-4.5. The field 'x' is not supported.",
+    "Bad request for model grok-4. 2 fields are not supported.",
+    "This model takes a temperature of up to 1.0; 1.5 is invalid.",
+    "This model takes a top_k of up to 64.0; 65.5 is invalid.",
+    "This model takes a presence_penalty of at least -2.0; -3 is invalid.",
+    "This model takes no text.verbosity; 'low' is invalid.",
+])
+def test_another_fault_mentioned_with_the_word_model_is_no_refused_model(monkeypatch, message):
+    body = json.dumps({"error": {"message": message, "type": "invalid_request_error"}}).encode()
+    conns = _install_fake_connections(monkeypatch, [FakeHTTPResponse(400, {}, body)])
+
+    result = run(_subscription_profile(kind="grok", auth_mode="api_key"), _cred(), b'{"messages": []}')
+
+    assert (result.status, len(conns)) == (400, 1)
+
+
 def test_a_working_substitution_is_reused_on_the_next_request(monkeypatch):
     conns = _install_fake_connections(monkeypatch, [
         _model_error("The model `gpt-6.1-sol` does not exist."), _ok(), _ok(),
@@ -395,6 +431,29 @@ def test_run_translates_a_full_sse_stream_to_anthropic_shaped_chunks(monkeypatch
     assert b"message_stop" in combined
 
 
+@pytest.mark.parametrize("kind,auth_mode", [("codex", "chatgpt_subscription"), ("grok", "grok_subscription")])
+def test_run_applies_requested_stop_sequences_to_the_response(monkeypatch, kind, auth_mode):
+    events = [
+        {"type": "response.created"},
+        {"type": "response.output_item.added", "item": {"type": "message"}},
+        {"type": "response.output_text.delta", "delta": "answer<end>more"},
+        {"type": "response.completed"},
+    ]
+    _install_fake_connection(monkeypatch, FakeHTTPResponse(200, {}, _sse_body(events)))
+    profile = _subscription_profile(kind=kind, auth_mode=auth_mode, name="Profile")
+    body = json.dumps({"messages": [{"role": "user", "content": "hi"}],
+                       "stop_sequences": ["", 42, "<end>"]}).encode()
+    result = run(profile, _cred(), body)
+
+    combined = b"".join(result.body_chunks)
+    assert result.status == 200
+    assert b'"text": "answer"' in combined
+    assert b'"stop_reason": "stop_sequence", "stop_sequence": "<end>"' in combined
+    assert b"more" not in combined
+    sent = json.loads(FakeHTTPSConnection.last_instance.requests[0]["body"])
+    assert "stop_sequences" not in sent and "stop" not in sent
+
+
 def test_run_returns_error_status_without_attempting_sse_parse(monkeypatch):
     error_body = json.dumps({"error": {"message": "invalid token"}}).encode()
     _install_fake_connection(monkeypatch, FakeHTTPResponse(401, {}, error_body))
@@ -406,6 +465,40 @@ def test_run_returns_error_status_without_attempting_sse_parse(monkeypatch):
     assert result.status == 401
     combined = b"".join(result.body_chunks)
     assert b"invalid token" in combined
+
+
+@pytest.mark.parametrize("status, expected", [
+    (400, "invalid_request_error"), (401, "authentication_error"), (402, "billing_error"),
+    (403, "permission_error"), (404, "not_found_error"), (409, "conflict_error"),
+    (413, "request_too_large"), (422, "invalid_request_error"), (429, "rate_limit_error"),
+    (500, "api_error"), (502, "api_error"), (503, "overloaded_error"), (504, "timeout_error"),
+    (529, "overloaded_error"),
+])
+def test_a_providers_error_gets_the_type_anthropic_gives_that_status(monkeypatch, status, expected):
+    body = json.dumps({"error": {"type": "server_words", "message": "What went wrong."}}).encode()
+    _install_fake_connection(monkeypatch, FakeHTTPResponse(status, {}, body))
+    result = run(_subscription_profile(), _cred(), json.dumps({"messages": []}).encode())
+    assert result.status == status
+    assert json.loads(b"".join(result.body_chunks)) == {
+        "type": "error", "error": {"type": expected, "message": "What went wrong."}}
+    assert result.error_text == body.decode()   # the account is still judged by the whole body
+
+
+@pytest.mark.parametrize("body, message", [
+    (b'{"code": "odd", "error": "No such thing."}', "No such thing."),
+    (b'{"detail": "Unsupported parameter: x"}', "Unsupported parameter: x"),
+    (b'{"error": {"code": "odd"}}', '{"error": {"code": "odd"}}'),
+    (b'{"error": {"code": "odd", "message": " "}}', '{"error": {"code": "odd", "message": " "}}'),
+    (b'{"detail": [{"msg": "odd"}]}', '{"detail": [{"msg": "odd"}]}'),
+    (b'["odd"]', '["odd"]'),
+    (b"<html>Bad gateway</html>", "<html>Bad gateway</html>"),
+    (b"x" * 2001, "x" * 2000),
+    (b"\n", "HTTP 502"),
+])
+def test_a_providers_error_in_any_shape_keeps_its_words(monkeypatch, body, message):
+    _install_fake_connection(monkeypatch, FakeHTTPResponse(502, {}, body))
+    result = run(_subscription_profile(), _cred(), json.dumps({"messages": []}).encode())
+    assert json.loads(b"".join(result.body_chunks))["error"] == {"type": "api_error", "message": message}
 
 
 def test_run_raises_bridge_error_on_connection_failure(monkeypatch):
@@ -914,6 +1007,51 @@ def test_effort_replacement_picks_the_nearest(effort, supported, expected):
 def test_other_errors_are_not_effort_refusals():
     assert bridge_module._effort_replacement(400, "model gpt-x not found", "high") is None
     assert bridge_module._effort_replacement(429, _ASTRA_MINIMAL + " reasoning.effort", "minimal") is None
+
+
+def _screenshot_body() -> bytes:
+    return json.dumps({"model": "claude-fable-5", "messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]}]}]}).encode()
+
+
+@pytest.mark.parametrize("refusal", [
+    _model_error("Image input is not supported."),
+    # Also reads as "not this model", which would move on to another one.
+    _model_error("Invalid model input: image."),
+    _model_error("Unsupported Media Type", status=415),
+])
+def test_a_refused_image_is_left_out_on_the_same_model(monkeypatch, refusal):
+    """Claude Code sends the whole history again on every turn, so a model that
+    takes no images would refuse the rest of the session."""
+    conns = _install_fake_connections(monkeypatch, [refusal, _ok()])
+
+    result = run(_subscription_profile(), _cred(), _screenshot_body())
+    list(result.body_chunks)
+
+    assert result.status == 200
+    assert _sent_model(conns[0]) == _sent_model(conns[1])
+    assert b"input_image" in conns[0].requests[0]["body"]
+    assert b"input_image" not in conns[1].requests[0]["body"]
+    assert b"did not accept it" in conns[1].requests[0]["body"]
+
+
+@pytest.mark.parametrize("refusal,requests", [
+    # Each names its own reason, so the image is kept.
+    ("The model `gpt-6.1-sol` does not exist.", 2),
+    ("Your input exceeds the maximum context length", 1),
+])
+def test_an_image_is_kept_when_the_refusal_is_about_something_else(monkeypatch, refusal, requests):
+    conns = _install_fake_connections(monkeypatch, [_model_error(refusal), _ok()])
+    list(run(_subscription_profile(), _cred(), _screenshot_body(), replay_reasoning=False).body_chunks)
+    assert len(conns) == requests
+    assert b"input_image" in conns[-1].requests[0]["body"]
+
+
+def test_an_image_is_left_out_only_once(monkeypatch):
+    conns = _install_fake_connections(monkeypatch, [_model_error("Bad request"), _model_error("Bad request")])
+    assert run(_subscription_profile(), _cred(), _screenshot_body()).status == 400
+    assert len(conns) == 2
 
 
 def test_every_failed_codex_refresh_escalates_and_is_logged(monkeypatch, tmp_path):

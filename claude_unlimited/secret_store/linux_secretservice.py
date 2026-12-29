@@ -23,13 +23,16 @@ docs/adr/0012-encrypted-file-secret-store-on-linux.md.
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import subprocess
+from typing import Optional
 
 from . import encrypted_file
 
 NAME = "Linux Secret Service (libsecret)"
 SERVICE = "claude-unlimited.oauth"
+_TIMEOUT = 60   # seconds; long enough to answer an unlock prompt
 
 _FILE_STORE_HINT = (
     "On a machine with no usable desktop keyring (a server, an SSH session), run "
@@ -54,6 +57,18 @@ def _require_secret_tool() -> None:
         )
 
 
+def _secret_tool(*args: str, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
+    """Runs `secret-tool`, but not for ever: a locked keyring waits for its
+    password in a prompt that nobody may see."""
+    try:
+        return subprocess.run(["secret-tool", *args], input=stdin, capture_output=True, text=True, timeout=_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise SecretStoreError(
+            f"The keyring did not answer `secret-tool {args[0]}` within {_TIMEOUT} seconds. "
+            "It may be locked and waiting for its password."
+        ) from None
+
+
 def set_token(profile_id: str, token: str) -> None:
     if encrypted_file.is_on():
         encrypted_file.save(profile_id, token)
@@ -66,11 +81,8 @@ def set_token(profile_id: str, token: str) -> None:
 
 def _store(profile_id: str, token: str) -> None:
     _require_secret_tool()
-    result = subprocess.run(
-        ["secret-tool", "store", "--label", f"Claude Unlimited: {profile_id}",
-         "service", SERVICE, "account", profile_id],
-        input=token, capture_output=True, text=True,
-    )
+    result = _secret_tool("store", "--label", f"Claude Unlimited: {profile_id}",
+                          "service", SERVICE, "account", profile_id, stdin=token)
     if result.returncode != 0:
         raise SecretStoreError(
             f"secret-tool store failed for profile {profile_id!r}: {(result.stderr or result.stdout).strip()}"
@@ -84,10 +96,7 @@ def get_token(profile_id: str) -> str:
             return stored
         # Saved before the file was chosen, so still in the keyring.
     _require_secret_tool()
-    result = subprocess.run(
-        ["secret-tool", "lookup", "service", SERVICE, "account", profile_id],
-        capture_output=True, text=True,
-    )
+    result = _secret_tool("lookup", "service", SERVICE, "account", profile_id)
     if result.returncode != 0 or not result.stdout:
         raise SecretStoreError(f"No stored credential found for profile {profile_id!r}.")
     # secret-tool lookup prints the secret with no trailing newline; strip
@@ -99,10 +108,8 @@ def delete_token(profile_id: str) -> None:
     encrypted_file.delete(profile_id)
     if shutil.which("secret-tool") is None:
         return  # nothing more to delete if the tool (and so the store) isn't even present
-    subprocess.run(
-        ["secret-tool", "clear", "service", SERVICE, "account", profile_id],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    with contextlib.suppress(SecretStoreError):   # like any other `clear` that fails
+        _secret_tool("clear", "service", SERVICE, "account", profile_id)
 
 
 def has_token(profile_id: str) -> bool:

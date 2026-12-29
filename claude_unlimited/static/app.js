@@ -145,9 +145,34 @@ function setLiveHtml(el, html, onRendered) {
   return true;
 }
 
+// Which rows a list shows, by element id: the filter they were read with.
+const _listShows = {};
+
+function listLoaded(el, filter = '') {
+  _listShows[el.id] = filter;
+  delete el.dataset.refreshError;
+}
+
+// A refresh that failed takes nothing away: the error stands above the rows
+// that are there. False when there are none, or they are of another filter.
+function keepRows(el, error, filter = '') {
+  if (_listShows[el.id] === filter) {
+    el.dataset.refreshError = error;
+    return true;
+  }
+  delete _listShows[el.id];
+  delete el.dataset.refreshError;
+  return false;
+}
+
 // ---- i18n ----
 
 let _strings = {};
+// "5m ago" in the dashboard's language. The browser knows these words, so they
+// are not in the locale files. The narrow form is the English one: in Romanian
+// it is "-5 m".
+const relativeTimeFormat = (code) => new Intl.RelativeTimeFormat(code, { style: code === 'en' ? 'narrow' : 'short' });
+let _relativeTime = relativeTimeFormat('en');
 
 function t(key) {
   return _strings[key] || key;
@@ -197,6 +222,8 @@ async function loadLocales() {
 async function setLanguage(code, { persist } = { persist: true }) {
   const { strings } = await api(`/api/locales/${encodeURIComponent(code)}`);
   _strings = strings;
+  document.documentElement.lang = code;
+  _relativeTime = relativeTimeFormat(code);
   applyTranslations();
   renderNotifList();
   const updateModeSelect = document.getElementById('updateModeSelect');
@@ -217,6 +244,10 @@ async function setLanguage(code, { persist } = { persist: true }) {
   // never touches it — re-derive it here.
   updateCodexModelHelp('f');
   updateCodexModelHelp('pd');
+  // Statistics is drawn again only when its figures change, and the language
+  // is none of them: have the next poll tick read and draw it.
+  _statsFingerprint = null;
+  _statsLastPoll = 0;
   // Keep the Settings-page language select and the compact rail one in sync
   // no matter which one triggered the change.
   [document.getElementById('languageSelect'), document.getElementById('railLangSelect')].forEach((el) => {
@@ -262,7 +293,12 @@ async function api(path, opts = {}) {
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
   if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = CSRF;
   const res = await fetch(path, Object.assign({}, opts, { headers }));
-  const body = await res.json();
+  const body = await res.json().catch((e) => {
+    // Not JSON, such as the error page of a proxy in between: the parser's
+    // own words say nothing to whoever reads them in a list or a message.
+    if (e.name !== 'SyntaxError') throw e;
+    throw new Error(t('error.unreadable_answer').replace('{status}', res.status));
+  });
   // A cancelled live poll may have finished reading before fetch noticed the
   // abort. Do not let that obsolete response reach a renderer.
   if (opts.signal && opts.signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -308,17 +344,17 @@ function formatPastRelative(isoString) {
   const diffSeconds = Math.max(0, (Date.now() - then) / 1000);
   if (diffSeconds < 60) return t('activity.moments_ago');
   const minutes = Math.floor(diffSeconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60) return _relativeTime.format(-minutes, 'minute');
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
+  if (hours < 24) return _relativeTime.format(-hours, 'hour');
   const days = Math.floor(hours / 24);
-  if (days < 7) return `${days}d ago`;
+  if (days < 7) return _relativeTime.format(-days, 'day');
   const weeks = Math.floor(days / 7);
-  if (weeks < 5) return `${weeks}w ago`;
+  if (weeks < 5) return _relativeTime.format(-weeks, 'week');
   const months = Math.floor(days / 30);
-  if (months < 12) return `${months}mo ago`;
+  if (months < 12) return _relativeTime.format(-months, 'month');
   const years = Math.floor(days / 365);
-  return `${years}y ago`;
+  return _relativeTime.format(-years, 'year');
 }
 
 function formatFutureRelative(isoString) {
@@ -494,6 +530,9 @@ const INTERACTIVE_SELECTOR = [
 // checkboxes, whose click is handled by the row around them.
 const SWITCH_SELECTOR = '.toggle';
 const CHECKBOX_SELECTOR = '.checkbox';
+// Buttons that pick one of a few. Which one is picked shows only in its class,
+// so a screen reader has to be told.
+const CHOICE_SELECTOR = '.seg-btn, .seg2-item, .mini-chart-opt, .mini-metric-opt, .filter-chip, .type-card';
 
 function applyA11ySemantics(root) {
   const scope = root && root.querySelectorAll ? root : document;
@@ -509,6 +548,9 @@ function applyA11ySemantics(root) {
     }
     const isCheckbox = el.matches(CHECKBOX_SELECTOR);
     if (isCheckbox) el.setAttribute('aria-checked', el.classList.contains('on') ? 'true' : 'false');
+    if (el.matches(CHOICE_SELECTOR)) {
+      el.setAttribute('aria-pressed', el.classList.contains('on') || el.classList.contains('sel') ? 'true' : 'false');
+    }
     // A real <button> already has all of this; adding role/tabindex to one is
     // noise at best and wrong at worst.
     if (el.tagName === 'BUTTON') continue;
@@ -523,7 +565,7 @@ function applyA11ySemantics(root) {
 // `.field-group` holding a `.field-label` div next to its input, which looks
 // right and says nothing to a screen reader. Rather than restructure the
 // markup, point each input at the label text that is already there.
-const LABELLABLE_SELECTOR = 'input:not([type=hidden]), select, textarea, .checkbox';
+const LABELLABLE_SELECTOR = 'input:not([type=hidden]), select, textarea, .checkbox, .toggle';
 
 function applyInputLabels(root) {
   const scope = root && root.nodeType === 1 ? root : document;
@@ -536,8 +578,10 @@ function applyInputLabels(root) {
     if (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby')) continue;
     if (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) continue;
 
-    const label = el.closest('.field-group, .field-row, .input-row, .check-row')
-      ?.querySelector('.field-label, .field-title, .check-title');
+    // A switch sits next to its title in a field row, a toggle row, or a
+    // notification row.
+    const label = el.closest('.field-group, .field-row, .input-row, .check-row, .toggle-row, .notif-row')
+      ?.querySelector('.field-label, .field-title, .check-title, .toggle-row-title');
     if (label) {
       if (!label.id) label.id = `lbl-${Math.random().toString(36).slice(2, 9)}`;
       el.setAttribute('aria-labelledby', label.id);
@@ -806,7 +850,7 @@ async function checkConnection() {
       ? t('banner.restarting') : t('banner.connection_lost');
     if (sub) sub.textContent = _restartExpected
       ? t('banner.restarting_sub')
-      : `${window.location.host} isn't responding — showing the last known state`;
+      : t('banner.connection_lost_sub').replace('{host}', window.location.host);
     // Poll hard while down: the daemon is typically back within a second, and
     // waiting out the idle interval left the Dashboard looking dead for up to
     // 20s after it had already recovered.
@@ -846,7 +890,7 @@ function refreshCurrentView() {
   const activeItem = document.querySelector('.rail-item.active');
   const view = activeItem ? activeItem.dataset.view : 'overview';
   window.scrollTo(0, 0);   // a new view starts at its top, not where the last one was
-  if (view === 'overview') { loadStatus().then(() => loadProfiles()); loadProjectUsage(); loadUsageSummary(); loadActivityPreview(); }
+  if (view === 'overview') { loadStatus().then(() => loadProfiles()); loadUsageSummary(); loadActivityPreview(); }
   if (view === 'profiles') loadProfilesTable();
   if (view === 'activity') loadActivity();
   if (view === 'settings') loadSettings();
@@ -1118,6 +1162,7 @@ function mountStatsChart(host, buckets, series, granularity) {
 }
 
 let _statsFingerprint = null;
+let _statsShown = null;   // the period whose figures are on screen
 let _statsLastPoll = 0;
 const STATS_POLL_MS = 10000;
 // The overview's usage card, for the same reason (see pollLiveUpdate).
@@ -1127,13 +1172,23 @@ const SUMMARY_POLL_MS = 5000;
 async function loadStats(opts = {}) {
   const el = document.getElementById('statsBody');
   if (!el) return;
+  const range = _statsRange;
+  el.setAttribute('aria-busy', _statsShown !== null && _statsShown !== range);
   let data;
   try {
-    data = await api(`/api/usage/stats?range=${encodeURIComponent(_statsRange)}`, opts);
+    data = await api(`/api/usage/stats?range=${encodeURIComponent(range)}`, opts);
   } catch (e) {
-    if (e.name === 'AbortError') return;
+    if (e.name === 'AbortError' || range !== _statsRange) return;
+    const unreadable = e.code === 'store_unreadable';   // it lasts, and the answer says why
+    if (range === _statsShown && !unreadable) return;   // one failed refresh: the figures on screen are still this period's
+    _statsFingerprint = _statsShown = null;
+    statsDestroyPlot();
+    setLiveHtml(el, `<div class="empty">${esc(unreadable ? e.message : t('stats.load_failed'))}</div>`);
+    el.setAttribute('aria-busy', false);
     return;
   }
+  // The answer for a period chosen earlier can arrive last.
+  if (range !== _statsRange) return;
   // pollLiveUpdate calls this every second. Rebuilding the chart that often
   // destroys the canvas under the pointer — the cursor freezes and the
   // readout sticks. Only re-render when the payload actually changed.
@@ -1143,12 +1198,16 @@ async function loadStats(opts = {}) {
   ]);
   if (fingerprint === _statsFingerprint && _statsPlot) return;
   _statsFingerprint = fingerprint;
+  _statsShown = range;
+  el.setAttribute('aria-busy', false);
   statsDestroyPlot();
 
   const tt = data.totals || {};
   const cacheHit = tt.cache_hit_percent === null || tt.cache_hit_percent === undefined
     ? '—' : `${tt.cache_hit_percent}%`;
-  const peak = Math.max(...(data.buckets || []).map((b) => b.cost_usd || 0), 0);
+  // The buckets count tokens; what each one cost is in the lines of the chart.
+  const peak = Math.max(...(data.buckets || []).map((_, i) =>
+    (data.series || []).reduce((sum, s) => sum + s.points[i], 0)), 0);
   const began = data.history_begins ? new Date(data.history_begins).toLocaleDateString() : null;
 
   const unsaved = data.unsaved || {};
@@ -1696,6 +1755,16 @@ function usageWindowLabelOrBlank(rawLabel) {
   return rawLabel ? usageWindowLabel(rawLabel, '') : '';
 }
 
+function renderProfileActions(p) {
+  const enabledLabel = t('profiles.enabled_label').replace('{name}', () => p.name);
+  const menuLabel = t('profiles.menu_label').replace('{name}', () => p.name);
+  return `
+    <div class="toggle ${p.enabled ? '' : 'off'} toggle-enabled" aria-label="${esc(enabledLabel)}"><div class="toggle-knob"></div></div>
+    <div class="kebab-btn" data-action="kebab" aria-label="${esc(menuLabel)}" aria-haspopup="menu">
+      <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
+    </div>`;
+}
+
 function renderProfileCard(p) {
   const isActive = (_lastStatus && _lastStatus.current_profile_id === p.id) || p.live_agents > 0;
   const statusColors = STATUS_COLORS[p.status_word] || { color: 'var(--good)', bg: 'var(--good-soft)' };
@@ -1761,13 +1830,22 @@ function renderProfileCard(p) {
       <div class="p-foot">
         <div class="p-foot-spacer"></div>
         <span>${p.automatic ? esc(t('profile.auto_rotation_on')) : esc(t('profile.manual_only'))}</span>
-        <div class="toggle ${p.enabled ? '' : 'off'} toggle-enabled"><div class="toggle-knob"></div></div>
-        <div class="kebab-btn" data-action="kebab">
-          <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
-        </div>
+        ${renderProfileActions(p)}
       </div>
     </div>
   `;
+}
+
+// False when the change was refused or got no answer, after saying why. Nothing
+// is drawn before the answer, so the page still shows what the daemon has.
+async function changeProfile(id, change) {
+  try {
+    await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify(change) });
+    return true;
+  } catch (e) {
+    showToast('error', t('toast.profile_save_failed'), e.message);
+    return false;
+  }
 }
 
 // Delegated and wired once, not per render: setLiveHtml reuses card nodes
@@ -1785,7 +1863,7 @@ document.getElementById('profiles').addEventListener('click', async (e) => {
   if (!toggle) return;
   const id = toggle.closest('.p-card').dataset.id;
   const enabled = toggle.classList.contains('off');
-  await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+  if (!(await changeProfile(id, { enabled }))) return;
   await loadProfiles();
   await loadStatus();
   renderStatStrip((await api('/api/profiles')).profiles);
@@ -1799,6 +1877,7 @@ async function loadProfiles(opts = {}) {
     const { profiles, distribute } = await api('/api/profiles', opts);
     _distributeOn = Boolean(distribute);
     _lastProfiles = profiles;
+    listLoaded(el);
     refreshCodexCreditsVisibility(opts);
     renderStatStrip(profiles);
     if (!profiles.length) {
@@ -1812,7 +1891,8 @@ async function loadProfiles(opts = {}) {
     setLiveHtml(el, ordered.map((p) => renderProfileCard(p)).join(''));
   } catch (e) {
     if (e.name === 'AbortError') return;
-    setLiveHtml(el, `<div class="empty">${esc(t('empty.profiles_load_error_prefix'))} ${esc(e.message)}</div>`);
+    const error = `${t('empty.profiles_load_error_prefix')} ${e.message}`;
+    if (!keepRows(el, error)) setLiveHtml(el, `<div class="empty">${esc(error)}</div>`);
   }
 }
 
@@ -1908,10 +1988,7 @@ function renderProfileTableRow(p) {
       </div>
       <div class="priority-cell"><div class="priority-num">${p.priority}</div></div>
       <div class="row-actions">
-        <div class="toggle ${p.enabled ? '' : 'off'} toggle-enabled"><div class="toggle-knob"></div></div>
-        <div class="kebab-btn" data-action="kebab">
-          <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
-        </div>
+        ${renderProfileActions(p)}
       </div>
     </div>
   `;
@@ -1932,6 +2009,8 @@ function filteredSortedProfiles(profiles) {
   return list.slice().sort(sorters[_profileSort] || sorters.priority);
 }
 
+const profilesFilter = () => JSON.stringify([_profileSearch, _profileStatusFilter, _profileSort]);
+
 let _profileDragActive = false;
 
 async function loadProfilesTable(opts = {}) {
@@ -1942,6 +2021,7 @@ async function loadProfilesTable(opts = {}) {
     const { profiles, distribute } = await api('/api/profiles', opts);
     _distributeOn = Boolean(distribute);
     _lastProfiles = profiles;
+    listLoaded(el, profilesFilter());
     if (sub) {
       const enabledCount = profiles.filter((p) => p.enabled).length;
       const activeName = (_lastStatus && _lastStatus.current_profile_name) || null;
@@ -1959,7 +2039,8 @@ async function loadProfilesTable(opts = {}) {
     setLiveHtml(el, visible.map(renderProfileTableRow).join(''));
   } catch (e) {
     if (e.name === 'AbortError') return;
-    setLiveHtml(el, `<div class="empty" style="border:none;">${esc(t('empty.profiles_load_error_prefix'))} ${esc(e.message)}</div>`);
+    const error = `${t('empty.profiles_load_error_prefix')} ${e.message}`;
+    if (!keepRows(el, error, profilesFilter())) setLiveHtml(el, `<div class="empty" style="border:none;">${esc(error)}</div>`);
   }
 }
 
@@ -1975,7 +2056,7 @@ async function loadProfilesTable(opts = {}) {
       const row = toggle.closest('.row');
       const id = row.dataset.id;
       const enabled = toggle.classList.contains('off');
-      await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+      if (!(await changeProfile(id, { enabled }))) return;
       showToast('success', enabled ? t('toast.profile_enabled') : t('toast.profile_disabled'), row.querySelector('.p-name').textContent);
       await loadProfilesTable();
       return;
@@ -1990,11 +2071,11 @@ async function loadProfilesTable(opts = {}) {
         if (next === null) return;
         const trimmed = next.trim();
         if (trimmed === '') {
-          await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ token_threshold: null }) });
+          if (!(await changeProfile(id, { token_threshold: null }))) return;
         } else {
           const num = Number(trimmed);
           if (!Number.isFinite(num) || num < 0) return;
-          await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ token_threshold: Math.round(num) }) });
+          if (!(await changeProfile(id, { token_threshold: Math.round(num) }))) return;
         }
         await loadProfilesTable();
         await loadProfiles();
@@ -2004,7 +2085,7 @@ async function loadProfilesTable(opts = {}) {
       if (next === null) return;
       const num = Number(next);
       if (!Number.isFinite(num) || num < 1 || num > 100) return;
-      await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ switch_threshold: num }) });
+      if (!(await changeProfile(id, { switch_threshold: num }))) return;
       await loadProfilesTable();
       await loadProfiles();
       return;
@@ -2046,32 +2127,32 @@ async function loadProfilesTable(opts = {}) {
     if (!row) return;
     e.preventDefault();
     row.classList.remove('drag-over');
-    const targetId = row.dataset.id;
-    if (!_dragRowId || _dragRowId === targetId) return;
-
-    // Reordering renumbers the whole list sequentially (1, 2, 3, ...) from
-    // the drop position rather than copying one Profile's priority onto
-    // another, which is a no-op whenever the two already match. Computed
-    // against ALL Profiles, not just the ones the current search/status
-    // filter shows: priority is a global rotation order, so a hidden Profile
-    // still needs a defined position in it.
-    const ordered = _lastProfiles.slice().sort((a, b) => a.priority - b.priority).map((p) => p.id);
-    const fromIdx = ordered.indexOf(_dragRowId);
-    const toIdx = ordered.indexOf(targetId);
-    if (fromIdx === -1 || toIdx === -1) return;
-    ordered.splice(toIdx, 0, ordered.splice(fromIdx, 1)[0]);
-
-    const byId = new Map(_lastProfiles.map((p) => [p.id, p]));
-    const updates = ordered
-      .map((id, i) => ({ id, priority: i + 1 }))
-      .filter(({ id, priority }) => byId.get(id)?.priority !== priority);
-    await Promise.all(updates.map(({ id, priority }) =>
-      api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ priority }) })));
-    // Both views show priority, so both are stale after a reorder — refreshing
-    // only the table left the Overview showing the previous order until
-    // something else happened to reload it.
-    await Promise.all([loadProfilesTable(), loadProfiles()]);
+    if (!_dragRowId || _dragRowId === row.dataset.id) return;
+    await moveProfile(_dragRowId, profilesInPriorityOrder().findIndex((p) => p.id === row.dataset.id));
   });
+}
+
+function profilesInPriorityOrder() {
+  return _lastProfiles.slice().sort((a, b) => a.priority - b.priority);
+}
+
+// Reordering renumbers the whole list sequentially (1, 2, 3, ...) from the new
+// position rather than copying one Profile's priority onto another, which is a
+// no-op whenever the two already match. Computed against ALL Profiles, not just
+// the ones the current search/status filter shows: priority is a global
+// rotation order, so a hidden Profile still needs a defined position in it.
+async function moveProfile(id, toIdx) {
+  const ordered = profilesInPriorityOrder();
+  const fromIdx = ordered.findIndex((p) => p.id === id);
+  if (fromIdx === -1 || !ordered[toIdx]) return;
+  ordered.splice(toIdx, 0, ordered.splice(fromIdx, 1)[0]);
+
+  await Promise.all(ordered.map((p, i) => p.priority !== i + 1
+    && api(`/api/profiles/${p.id}`, { method: 'PATCH', body: JSON.stringify({ priority: i + 1 }) })));
+  // Both views show priority, so both are stale after a reorder — refreshing
+  // only the table left the Overview showing the previous order until
+  // something else happened to reload it.
+  await Promise.all([loadProfilesTable(), loadProfiles()]);
 }
 
 // ---- kebab context menu ----
@@ -2090,12 +2171,16 @@ function openProfileKebabMenu(anchorBtn, profileId) {
 
   const profile = _lastProfiles.find((p) => p.id === profileId);
   if (!profile) return;
+  const place = profilesInPriorityOrder().indexOf(profile);
 
   const items = [
     { icon: '<path d="M4 20l4.2-.7L19 8.5a2 2 0 0 0 0-2.8l-.7-.7a2 2 0 0 0-2.8 0L4.7 15.8 4 20Z"/>', label: t('profiles.menu_edit'), action: 'edit' },
     { icon: '<path d="M3 12h4l2.5-7L13 19l2-7h6"/>', label: t('profiles.menu_view_activity'), action: 'activity' },
     { icon: '<path d="M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z"/><path d="M9 12l2 2 4-4"/>', label: t('profiles.menu_test_connection'), action: 'test' },
     { icon: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>', label: t('profiles.menu_fetch_info'), action: 'fetch_info' },
+    { divider: true },
+    { icon: '<path d="M12 19V5M6 11l6-6 6 6"/>', label: t('profiles.move_up'), action: 'move_up', disabled: place === 0 },
+    { icon: '<path d="M12 5v14M6 13l6 6 6-6"/>', label: t('profiles.move_down'), action: 'move_down', disabled: place === _lastProfiles.length - 1 },
     { divider: true },
     { icon: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/>', label: t('profiles.menu_take_over'), action: 'take_over', title: t('profiles.take_over_tooltip') },
     { icon: '<circle cx="12" cy="5" r="2"/><path d="M12 7v3M6 21v-3a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v3"/><circle cx="6" cy="21" r="1"/><circle cx="18" cy="21" r="1"/>',
@@ -2112,7 +2197,7 @@ function openProfileKebabMenu(anchorBtn, profileId) {
   pop.setAttribute('role', 'menu');
   pop.innerHTML = items.map((it) => it.divider
     ? '<div class="menu-divider"></div>'
-    : `<div class="menu-item ${it.danger ? 'danger' : ''}" role="menuitem" tabindex="-1" data-menu-action="${it.action}" ${it.title ? `title="${esc(it.title)}"` : ''}>
+    : `<div class="menu-item ${it.danger ? 'danger' : ''}" role="menuitem" tabindex="-1" data-menu-action="${it.action}" ${it.title ? `title="${esc(it.title)}"` : ''}${it.disabled ? ' aria-disabled="true"' : ''}>
          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${it.icon}</svg>
          ${esc(it.label)}
        </div>`
@@ -2127,14 +2212,29 @@ function openProfileKebabMenu(anchorBtn, profileId) {
   pop.querySelectorAll('[data-menu-action]').forEach((item) => {
     item.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (item.getAttribute('aria-disabled') === 'true') return;
       const action = item.dataset.menuAction;
       closeKebabMenu();
       // Before the action, so that a dialog it opens gives the focus back here.
       anchorBtn.focus({ preventScroll: true });
       if (action === 'edit') openProfileDetailModal(profileId);
       if (action === 'activity') switchView('activity');
+      if (action === 'move_up' || action === 'move_down') {
+        const toIdx = place + (action === 'move_up' ? -1 : 1);
+        const list = anchorBtn.closest('#profilesTableBody, #profiles');
+        try {
+          await moveProfile(profileId, toIdx);
+          showToast('success', t('profiles.moved').replace('{n}', String(toIdx + 1)), profile.name);
+        } catch (e2) {
+          showToast('error', t('toast.settings_save_failed'), e2.message);
+        }
+        // The redraw put the row somewhere else, and its button lost the focus.
+        if (document.activeElement === document.body) {
+          list?.querySelector(`[data-id="${profileId}"] [data-action="kebab"]`)?.focus();
+        }
+      }
       if (action === 'toggle') {
-        await api(`/api/profiles/${profileId}`, { method: 'PATCH', body: JSON.stringify({ enabled: !profile.enabled }) });
+        if (!(await changeProfile(profileId, { enabled: !profile.enabled }))) return;
         showToast('success', profile.enabled ? t('toast.profile_disabled') : t('toast.profile_enabled'), profile.name);
         await loadProfilesTable();
         await loadProfiles();
@@ -2309,6 +2409,7 @@ function openProfileDetailModal(profileId) {
   document.getElementById('pd_budget_input').value = p.monthly_budget_cap != null ? p.monthly_budget_cap.toFixed(2) : '';
   document.getElementById('pd_context_window_input').value = p.context_window != null ? p.context_window : '';
   document.getElementById('pd_max_output_tokens_input').value = p.max_output_tokens != null ? p.max_output_tokens : '';
+  document.getElementById('pd_health_url_input').value = p.health_url || '';
   document.getElementById('pd_concurrency_fields').style.display = isApi || isCodex ? '' : 'none';
   document.getElementById('pd_max_concurrency_input').value = p.max_concurrency != null ? p.max_concurrency : '';
   document.getElementById('pd_background_max_concurrency_input').value = p.background_max_concurrency != null ? p.background_max_concurrency : '';
@@ -2463,6 +2564,7 @@ async function saveProfileDetail() {
     payload.context_window = rawWindow === '' ? null : Math.round(Number(rawWindow));
     const rawOutput = document.getElementById('pd_max_output_tokens_input').value.trim();
     payload.max_output_tokens = rawOutput === '' ? null : Math.round(Number(rawOutput));
+    payload.health_url = document.getElementById('pd_health_url_input').value.trim() || null;
   }
   if (isApi || isCodex) {
     const rawSlots = document.getElementById('pd_max_concurrency_input').value.trim();
@@ -2535,6 +2637,7 @@ const PROJECT_COLORS = ['#43C6FF', '#FF5FA6', '#35D07F', '#FFB020', '#C97BFF', '
 let _lastProjects = [];
 
 function renderProjectUsageList(projects) {
+  _lastProjects = projects;
   const el = document.getElementById('projectUsageList');
   if (!el) return;
   if (!projects.length) {
@@ -2555,19 +2658,6 @@ function renderProjectUsageList(projects) {
   }).join(''));
 }
 
-async function loadProjectUsage(opts = {}) {
-  const el = document.getElementById('projectUsageList');
-  if (!el) return;
-  try {
-    const { projects } = await api('/api/usage/projects', opts);
-    _lastProjects = projects;
-    renderProjectUsageList(projects);
-  } catch (e) {
-    if (e.name === 'AbortError') return;
-    setLiveHtml(el, `<div class="empty">${esc(e.message)}</div>`);
-  }
-}
-
 // ---- usage summary charts (tokens/day, model split, busiest hours, cost) ----
 
 // Ordered so any two adjacent entries sit in different hue families;
@@ -2576,6 +2666,7 @@ async function loadProjectUsage(opts = {}) {
 const MODEL_COLORS = ['#43C6FF', '#FF5FA6', '#35D07F', '#FFB020', '#C97BFF', '#2FD9C4', '#FF5C5C', '#5C5C63'];
 
 function formatTokenCount(n) {
+  if (n === null || n === undefined) return '—';
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
   if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
   return String(n);
@@ -2836,10 +2927,20 @@ const RANGE_CAPTION_KEYS = {
 };
 
 let _usageRange = localStorage.getItem('cu-usage-range') || '1w';
+let _usageShown = null;   // the period whose figures are on screen
 
 async function loadUsageSummary(opts = {}) {
+  const range = _usageRange;
+  const [charts, costRow, projectList] = ['usageCharts', 'costRow', 'projectUsageList'].map((id) => document.getElementById(id));
+  const setBusy = (busy, ...cards) => cards.forEach((el) => el.setAttribute('aria-busy', busy));
+  setBusy(_usageShown !== null && _usageShown !== range, charts, costRow, projectList);
   try {
-    const summary = await api(`/api/usage/summary?range=${encodeURIComponent(_usageRange)}`, opts);
+    const summary = await api(`/api/usage/summary?range=${encodeURIComponent(range)}`, opts);
+    const profiles = _lastProfiles.length ? _lastProfiles : (await api('/api/profiles', opts)).profiles;
+    // The answer for a period chosen earlier can arrive last.
+    if (range !== _usageRange) return;
+    _usageShown = range;
+    setBusy(false, charts, costRow, projectList);
     applyMiniChartStyle('tokens', currentMiniChartStyle('tokens'));
     applyMiniChartStyle('model', currentMiniChartStyle('model'));
     applyMiniChartStyle('account', currentMiniChartStyle('account'));
@@ -2848,13 +2949,20 @@ async function loadUsageSummary(opts = {}) {
     renderTokensChart(summary.daily_totals, summary.granularity, summary.bucket_hours);
     renderAccountUsageChart(summary.daily_totals_by_profile, summary.profile_colors, summary.profile_names);
     renderModelSplit(summary.model_split);
+    listLoaded(projectList, range);
+    renderProjectUsageList(summary.project_split);
     renderHeatmap(summary.hourly_histogram);
-    renderCostRow(_lastProfiles.length ? _lastProfiles : (await api('/api/profiles', opts)).profiles, summary.cost_by_profile);
+    renderCostRow(profiles, summary.cost_by_profile);
     const caption = document.getElementById('tokensSubCaption');
     if (caption) caption.textContent = t(RANGE_CAPTION_KEYS[summary.range] || RANGE_CAPTION_KEYS['1w']);
   } catch (e) {
-    if (e.name === 'AbortError') return;
+    if (e.name === 'AbortError' || range !== _usageRange) return;
     // Overview stays usable even if usage data can't be loaded.
+    if (!keepRows(projectList, e.message, range)) setLiveHtml(projectList, `<div class="empty">${esc(e.message)}</div>`);
+    const unreadable = e.code === 'store_unreadable';
+    if (range === _usageShown && !unreadable) return;
+    setLiveHtml(costRow, `<div class="empty">${esc(unreadable ? e.message : t('stats.load_failed'))}</div>`);
+    setBusy(false, costRow, projectList);   // the charts are still those of the period before
   }
 }
 
@@ -2944,10 +3052,12 @@ async function loadActivityPreview(opts = {}) {
   const el = document.getElementById('activityPreview');
   try {
     const { events } = await api('/api/activity?limit=8', opts);
+    listLoaded(el);
     renderActivityFeed(el, events, false);
   } catch (e) {
     if (e.name === 'AbortError') return;
-    setLiveHtml(el, `<div class="empty">${esc(t('empty.activity_load_error_prefix'))} ${esc(e.message)}</div>`);
+    const error = `${t('empty.activity_load_error_prefix')} ${e.message}`;
+    if (!keepRows(el, error)) setLiveHtml(el, `<div class="empty">${esc(error)}</div>`);
   }
 }
 
@@ -3004,11 +3114,13 @@ async function loadActivity(opts = {}, older = false) {
   const load = ++_activityLoad;
   const el = document.getElementById('activityList');
   const params = activityQueryParams();
+  const filter = String(params);
   if (older) params.set('before', _activityEvents.at(-1).id);
   try {
     const { events } = await api(`/api/activity?${params}`, opts);
     if (load !== _activityLoad) return;
     _activityEvents = older ? _activityEvents.concat(events) : events;
+    listLoaded(el, filter);
     renderActivityFeed(el, _activityEvents, false);
     document.getElementById('activityOlderBtn').style.display = events.length < ACTIVITY_PAGE ? 'none' : 'block';
   } catch (e) {
@@ -3018,8 +3130,10 @@ async function loadActivity(opts = {}, older = false) {
       showToast('error', t('empty.activity_load_error_prefix'), e.message);
       return;
     }
+    const error = `${t('empty.activity_load_error_prefix')} ${e.message}`;
+    if (keepRows(el, error, filter)) return;
     document.getElementById('activityOlderBtn').style.display = 'none';
-    setLiveHtml(el, `<div class="empty">${esc(t('empty.activity_load_error_prefix'))} ${esc(e.message)}</div>`);
+    setLiveHtml(el, `<div class="empty">${esc(error)}</div>`);
   }
 }
 
@@ -3634,16 +3748,26 @@ async function loadDaemonServiceStatus() {
     const uptime = _lastStatus ? formatDuration(_lastStatus.uptime_seconds) : '';
     const host = window.location.host || 'claude.unlimited:4317';
     let statusText = `up ${uptime} · listening on ${host}`;
-    if (s.installed) statusText += s.running ? ' · installed (auto-start on login)' : ' · installed but not running via launchd';
+    if (s.installed) statusText += s.running ? ' · installed (auto-start on login)' : ' · installed but not running';
     if (sub) sub.textContent = statusText;
   } catch (e) {
     if (sub) sub.textContent = '';
   }
 }
 
-async function toggleAutostart() {
+function toggleAutostart() {
   const toggle = document.getElementById('autostartToggle');
-  const installing = toggle.classList.contains('off');
+  if (toggle.classList.contains('off')) return setAutostart(true);
+  openConfirmModal({
+    title: t('settings.daemon.autostart_off_title'),
+    body: t('settings.daemon.autostart_off_body'),
+    confirmText: 'STOP',
+    actionLabel: t('settings.daemon.autostart_off_action'),
+    onConfirm: () => setAutostart(false),
+  });
+}
+
+async function setAutostart(installing) {
   try {
     if (installing) {
       const port = Number(window.location.port) || 4317;
@@ -3652,6 +3776,12 @@ async function toggleAutostart() {
       await api('/api/service/uninstall', { method: 'POST', body: '{}' });
     }
   } catch (e) {
+    if (!installing && e instanceof TypeError) {
+      // The service this stops is the daemon that would answer. No answer is
+      // what success looks like, so let the connection banner tell it.
+      await checkConnection();
+      return;
+    }
     showToast('error', t('toast.autostart_failed'), e.message);
   }
   await loadDaemonServiceStatus();
@@ -3664,7 +3794,7 @@ async function loadProcessStats(opts = {}) {
     const memEl = document.getElementById('processMemoryValue');
     const upEl = document.getElementById('processUptimeValue');
     if (pidEl) pidEl.textContent = String(p.pid);
-    if (memEl) memEl.textContent = `${p.memory_mb.toFixed(1)} MB`;
+    if (memEl) memEl.textContent = p.memory_mb == null ? '—' : `${p.memory_mb.toFixed(1)} MB`;
     if (upEl) upEl.textContent = formatDuration(p.uptime_seconds);
 
     const restartBtn = document.getElementById('restartProcessBtn');
@@ -4079,11 +4209,12 @@ async function importCurrentLogin() {
   const statusEl = document.getElementById('importStatus');
   statusEl.style.display = '';
   statusEl.className = 'import-status';
-  statusEl.textContent = 'Looking for a Claude Code login on this Mac…';
+  statusEl.textContent = t('modal.add_profile.import_looking');
   try {
     const result = await api('/api/import-claude-code', { method: 'POST', body: '{}' });
     statusEl.className = 'import-status ok';
-    statusEl.textContent = `Imported ${result.account.email || result.profile.name}${result.account.org_name ? ' · ' + result.account.org_name : ''}.`;
+    const account = [result.account.email || result.profile.name, result.account.org_name].filter(Boolean).join(' · ');
+    statusEl.textContent = t('modal.add_profile.import_done').replace('{account}', () => account);
     await loadProfiles();
     await loadProfilesTable();
     setTimeout(closeModal, 900);
@@ -4200,10 +4331,10 @@ function selectImportFile(file) {
 function readImportFile() {
   return new Promise((resolve, reject) => {
     const input = document.getElementById('imp_file');
-    if (!input.files.length) { reject(new Error('Choose a bundle file first.')); return; }
+    if (!input.files.length) { reject(new Error(t('modal.import.no_file'))); return; }
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error('Could not read the file.'));
+    reader.onerror = () => reject(new Error(t('modal.import.unreadable_file')));
     reader.readAsText(input.files[0]);
   });
 }
@@ -4230,13 +4361,15 @@ async function previewImport() {
     const bodyEl = document.getElementById('imp_preview_body');
     const lines = [];
     if (result.profiles.length) {
-      lines.push(`<div><strong>${result.profiles.length}</strong> profile(s): ${result.profiles.map((p) => esc(p.name)).join(', ')}</div>`);
+      const names = result.profiles.map((p) => esc(p.name)).join(', ');
+      lines.push(esc(t('modal.import.has_profiles'))
+        .replace('{n}', `<strong>${result.profiles.length}</strong>`).replace('{names}', () => names));
     } else {
-      lines.push('<div>No profiles in this bundle.</div>');
+      lines.push(esc(t('modal.import.no_profiles')));
     }
-    lines.push(`<div>${result.settings_included ? 'Includes settings.' : 'No settings in this bundle.'}</div>`);
-    if (result.activity_count) lines.push(`<div>${result.activity_count} activity event(s) (not importable — a machine's own history is its own).</div>`);
-    bodyEl.innerHTML = lines.join('');
+    lines.push(esc(t(result.settings_included ? 'modal.import.has_settings' : 'modal.import.no_settings')));
+    if (result.activity_count) lines.push(esc(t('modal.import.has_activity')).replace('{n}', result.activity_count));
+    bodyEl.innerHTML = lines.map((line) => `<div>${line}</div>`).join('');
 
     document.getElementById('imp_profiles_wrap').style.display = result.profiles.length ? '' : 'none';
     document.getElementById('imp_conflict_wrap').style.display = result.profiles.length ? '' : 'none';
@@ -4379,7 +4512,7 @@ function switchView(view, { history = 'push' } = {}) {
     el.style.display = el.dataset.viewPanel === view ? '' : 'none';
   });
 
-  if (view === 'overview') { loadStatus().then(() => loadProfiles()); loadProjectUsage(); loadUsageSummary(); loadActivityPreview(); }
+  if (view === 'overview') { loadStatus().then(() => loadProfiles()); loadUsageSummary(); loadActivityPreview(); }
   if (view === 'profiles') loadProfilesTable();
   if (view === 'stats') loadStats();
   if (view === 'activity') { renderActivityFilters(); loadActivity(); }
@@ -4452,7 +4585,6 @@ async function pollLiveUpdate() {
       if (summaryDue) _summaryLastPoll = Date.now();
       await Promise.all([
         loadProfiles(opts),
-        loadProjectUsage(opts),
         summaryDue ? loadUsageSummary(opts) : Promise.resolve(),
         loadActivityPreview(opts),
       ]);
@@ -4649,7 +4781,7 @@ document.querySelectorAll('.mini-metric-opt').forEach((el) => {
 document.getElementById('refreshBtn').addEventListener('click', async () => {
   const btn = document.getElementById('refreshBtn');
   btn.classList.add('spinning');
-  await Promise.all([loadStatus().then(() => loadProfiles()), loadProjectUsage(), loadUsageSummary(), loadActivityPreview()]);
+  await Promise.all([loadStatus().then(() => loadProfiles()), loadUsageSummary(), loadActivityPreview()]);
   setTimeout(() => btn.classList.remove('spinning'), 400);
   showToast('success', t('toast.refreshed'), '');
 });
@@ -5273,7 +5405,6 @@ initSettingsNav();
 initWidgetButton();
 loadLocales().then(() => {
   loadStatus().then(() => loadProfiles());
-  loadProjectUsage();
   loadUsageSummary();
   // Restore whatever the URL asks for instead of always opening Overview.
   // After loadLocales so the restored view renders with real labels, and with

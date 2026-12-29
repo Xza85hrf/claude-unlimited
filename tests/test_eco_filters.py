@@ -2,6 +2,7 @@
 being named, and a running conversation keeps the bytes it was sent."""
 import hashlib
 import json
+import os
 import random
 import re
 import subprocess
@@ -271,7 +272,7 @@ def test_the_same_bytes_in_another_process():
               "print(json.dumps([eco_filters.compact_text(t, 'aggressive') for t in json.load(sys.stdin)]))")
     texts = json.dumps(sorted(SAMPLES.values()))
     runs = {subprocess.run([sys.executable, "-c", script], input=texts, capture_output=True, text=True, check=True,
-                           env={"PYTHONHASHSEED": seed, "PATH": "/usr/bin:/bin"}).stdout for seed in ("0", "1", "random")}
+                           env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in ("0", "1", "random")}
     assert len(runs) == 1
 
 
@@ -395,6 +396,54 @@ def test_a_cut_write_costs_only_its_own_line_and_an_old_file_is_trimmed(restart,
     monkeypatch.setattr(forms, "_KEEP", 2)
     assert forms.form_of(five, True, "off") == "2-light"
     assert forms.path().read_text() == f"begun light\n{five} 2-light\n{three} 1-light\n"
+
+
+def _keys(*numbers):
+    return [f"{n:016x}" for n in numbers]
+
+
+def test_a_running_daemon_trims_too(restart, monkeypatch):
+    monkeypatch.setattr(forms, "_KEEP", 5)
+    monkeypatch.setattr(forms, "_SPARE", 3)
+    longest = 0
+    for key in _keys(*range(1, 31)):
+        assert forms.form_of(key, False, "aggressive") == "2-aggressive"
+        longest = max(longest, len(forms._kept[forms.path()]), len(forms.path().read_text().split("\n")) // 2)
+    assert longest <= 5 + 3 + 1
+    lines = forms.path().read_text().split()
+    assert lines[:2] == ["begun", "aggressive"] and lines[-2:] == _keys(30) + ["2-aggressive"]
+    # the newest keep their form, whatever is set now, for this process and for the next one
+    for _ in range(2):
+        assert [forms.form_of(key, True, "off") for key in _keys(*range(26, 31))] == ["2-aggressive"] * 5
+        restart()
+
+
+@pytest.mark.parametrize("what", ["read", "written"])
+def test_a_file_that_cannot_be_trimmed_costs_no_form(restart, monkeypatch, what):
+    monkeypatch.setattr(forms, "_KEEP", 3)
+    monkeypatch.setattr(forms, "_SPARE", 2)
+    keys = _keys(*range(1, 5))
+    for key in keys:
+        forms.form_of(key, False, "light")
+    load, denied = forms._load, []
+
+    def refuse(target):
+        def closed(*args, **kwargs):
+            denied.append(args)
+            raise PermissionError(13, "denied")
+        with monkeypatch.context() as m:
+            if what == "read":
+                m.setattr(forms, "open", closed, raising=False)
+            else:
+                m.setattr(forms.os, "open", closed)
+            return load(target)
+    monkeypatch.setattr(forms, "_load", refuse)
+    forms.form_of(_keys(5)[0], False, "light")
+    assert denied
+    assert [forms.form_of(key, True, "off") for key in (_keys(3, 4, 5))] == ["2-light"] * 3
+    monkeypatch.setattr(forms, "_load", load)
+    restart()
+    assert [forms.form_of(key, True, "off") for key in (_keys(3, 4, 5))] == ["2-light"] * 3
 
 
 def test_the_file_holds_no_text_and_is_the_users_own(restart):

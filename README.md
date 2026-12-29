@@ -117,7 +117,7 @@ Anthropic and Gemini API keys, your own gateway — and treats them as one conti
 | 🔔 | **Notifications** — told before you run out, not after. |
 | 🔑 | **OS-native credential storage** — Keychain / Secret Service / DPAPI. Never plaintext on disk. |
 | 📦 | **Encrypted export/import** — move your whole setup to another machine safely. |
-| 🌍 | **4 languages** — English, Spanish, Romanian, German. |
+| 🌍 | **5 languages** — English, Spanish, Romanian, German, Polish. |
 | 🪶 | **Almost no dependencies** — Python standard library, one library for encryption, zero frontend build. |
 
 ---
@@ -179,8 +179,8 @@ This is the part worth being explicit about:
   with a local placeholder token. The real credential is substituted server-side and never
   returned to the client.
 - **Most outbound traffic is the API call you already intended to make** — same
-  destination as without this tool. Four other kinds of request go out on their own,
-  and they are all of them:
+  destination as without this tool. Five other kinds of request go out on their own,
+  the last only if you set it up, and they are all of them:
   - a once-a-day version check against GitHub's public API;
   - refreshing a subscription account's own OAuth token with the provider it belongs to
     (`auth.x.ai` for Grok) shortly before it expires, so an account you
@@ -190,9 +190,12 @@ This is the part worth being explicit about:
     read-only usage endpoint (for Grok, the billing read its own CLI makes) every 5–10 minutes. It
     pauses after 30 minutes idle and sends no messages ([details](#keeping-usage-numbers-fresh));
   - for a Claude account whose plan (Pro/Max/Ultra) is still unknown, one read-only
-    account-profile lookup, at most once a day while you're active.
+    account-profile lookup, at most once a day while you're active;
+  - if you give an API-key profile a health check URL, a plain GET to it every 30 seconds
+    while you're active. It carries no key and can only go to the host the profile already
+    points at.
 
-  API keys, Gemini's included, are never polled. Beyond your own requests, a key is used for one
+  An API key, Gemini's included, is never used for polling. Beyond your own requests, a key is used for one
   small test request when you add or enable it, and for a connection test when you ask for one.
 
 ---
@@ -233,7 +236,8 @@ credentials are stored with Windows DPAPI instead of the Keychain.
 > please [open an issue](https://github.com/DevDock-AI/claude-unlimited/issues).
 
 Don't want it starting on login? Turn it off in **Settings → Daemon**, or run
-`claude-unlimited uninstall`. It keeps running either way until you stop it.
+`claude-unlimited uninstall`. Both also stop the background service;
+`claude-unlimited code` starts the daemon again when you need it.
 
 > **Using an AI agent to set this up?** Point it at
 > [`AGENTS.md`](AGENTS.md) — it spells out the install, what's safe, and the
@@ -440,6 +444,11 @@ or your own server. Plain http sends the key unencrypted, so use it where you tr
 network. This applies to API-key profiles only — a Codex profile's Base URL is always
 `https://`.
 
+Claude Code names your account and your device in every request (`account_uuid` and `device_id` in
+`metadata.user_id`). They are meant for Anthropic, so a server at any other address does not get
+them; the session id stays. If your own gateway counts usage by these ids, count by its API key or
+by the session id instead.
+
 Two optional model fields decide what the endpoint is asked for:
 
 - **Force model** — every request to this profile uses exactly this model, whatever Claude
@@ -449,8 +458,9 @@ Two optional model fields decide what the endpoint is asked for:
 
 If both are filled, the forced model is always sent first; the default is used only if the
 endpoint refuses the forced one. A refusal is remembered for that profile, so later requests
-go straight to the model that works. A "prompt is too long" error is never mistaken for a
-refused model.
+go straight to the model that works. A 403 that does not say the model is missing or not
+allowed (a flagged request, a spent key limit) moves only that one request to the default
+model. A "prompt is too long" error is never mistaken for a refused model.
 
 For a model server you run yourself, four more optional fields in the profile's edit dialog
 describe its limits:
@@ -480,7 +490,16 @@ describe its limits:
 A Codex profile's edit dialog has the last two as well. Requests that the `codex` CLI sends
 through the pool are not counted.
 
-All four are empty by default, and an empty field changes nothing.
+A server can also be down while its key is still fine. Give the API profile a **Health check
+URL** in the same dialog, for example `http://localhost:8000/health`. It has to be on the same
+host as the Base URL; the port may differ. While you're active it is read every 30 seconds
+with a plain GET, without the key and without following redirects, and only the status code
+is looked at. Two failed reads in a row (no answer within 5 seconds, or anything but 2xx)
+take the profile out of rotation, and the next read that passes puts it back. The last
+profile that can serve is never taken out, and a read that fails while the server is
+answering a request of yours is not counted. Leave the field blank and nothing is sent.
+
+All five fields are empty by default, and an empty field changes nothing.
 
 ---
 
@@ -497,7 +516,8 @@ streaming and tool calls included.
   so if you want it only as a last resort, give it the highest priority number.
 - **Set a limit.** A **token threshold** takes the profile out of rotation once it has used
   that many tokens in total. A **monthly budget cap** does the same once the month's estimated
-  cost reaches it, and lets the profile back in when the next month starts. The cost shown in
+  cost reaches it, and lets the profile back in when the next month starts. While the usage
+  database cannot be read, a profile with either limit is held. The cost shown in
   the dashboard is an estimate from Google's published paid-tier prices.
 - **Which model answers** is up to [the model table](#grok-and-gemini-have-their-own-columns),
   or the profile's own override.
@@ -540,11 +560,13 @@ The dashboard URL stays in Claude Code's status line while you work.
    reads 100% is marked exhausted even with 5-hour room left, and rejoins at the weekly reset;
    a Claude account is only taken out when Claude itself rejects the request for its week.
 3. The next account takes over **on the next request**. Your session continues
-   uninterrupted; nothing is lost and nothing is restarted.
+   uninterrupted; nothing is lost and nothing is restarted. When an API key, ChatGPT, Grok or
+   Gemini account answers a request with a rejected login, a rate limit or a server error, the
+   next account answers that same request.
 4. When a quota window resets, that account rejoins the rotation automatically.
 
-A brief rate-limit blip never causes a switch — only a real threshold crossing or genuine
-exhaustion does.
+A brief rate-limit blip never causes a switch: when the provider asks for a wait of a few
+seconds, the answer goes to Claude Code, which tries again on the same account.
 
 **Coming back.** Once it has switched, the pool stays on the new account for as long as that
 account works — even after your first-choice one refills. That is on purpose: moving back
@@ -895,12 +917,13 @@ it deliberately stays true for 15 minutes after the last request so the dashboar
 <br>
 
 - **Overview** — account cards (roomy list or compact cells), live usage and cost, model
-  breakdown, per-project attribution, and recent activity.
+  breakdown, each project's share of the tokens in the chosen period, and recent activity.
 - **Profiles** — the full table: search, filter, sort, drag to reorder priority, and a
-  menu to edit, test, disable, or remove.
+  menu to edit, move up or down, test, disable, or remove.
 - **Statistics** — cost and tokens over time, by model, project and account, over ranges
-  from today to all time. Also shows which model each request asked for against the one
-  that actually served it, an activity grid of calls per day, and what ECO has saved.
+  from the last 24 hours to all time. Also shows which model each request asked for
+  against the one that actually served it, an activity grid of calls per day, and what ECO
+  has saved.
   A model without a published price shows a dash, not $0.00, and its requests are counted.
 - **Activity** — every rotation, session, and config change, filterable and exportable.
 - **Settings** — updates, [models parity](#which-gpt-model-runs-your-claude-model),
@@ -1210,11 +1233,11 @@ Auto-start on login — the same thing **Settings → Daemon** controls.
 | Command | What it's for |
 |---|---|
 | `claude-unlimited install` | Start automatically on login (`launchd` / `systemd --user` / Task Scheduler), and start now. |
-| `claude-unlimited uninstall` | Stop starting on login. |
+| `claude-unlimited uninstall` | Stop starting on login, and stop the service now. |
 | `claude-unlimited service-start` | Start the background daemon now. |
 | `claude-unlimited service-stop` | Stop it. |
 | `claude-unlimited hud install` / `status` / `remove` | macOS only. The HUD installs and updates itself, so this is rarely needed: `install` brings it back (or re-downloads it), `status` shows whether it is installed and starts at login, `remove` takes it away **and keeps it away** until you run `install`. |
-| `claude-unlimited restart` | Stop and start the daemon, service-managed or not. Needed after an update replaces the code, since a running process keeps serving the version it started with. |
+| `claude-unlimited restart` | Stop and start the daemon, service-managed or not. Needed after an update replaces the code, since a running process keeps serving the version it started with. Exits with an error if the old daemon could not be stopped. |
 
 A stop or restart on macOS and Linux gives the answers that are still being sent up to
 30 seconds to finish. The daemon accepts no new requests in that time. Press Ctrl-C twice

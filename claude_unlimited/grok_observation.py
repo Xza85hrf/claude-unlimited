@@ -30,7 +30,7 @@ from typing import Optional
 
 from .observation import (
     AuthInvalid, BudgetUnavailable, Observation, ProviderUnavailable, QuotaExhausted,
-    ShortRateLimit, Unknown,
+    ShortRateLimit, Unknown, parse_retry_after,
 )
 
 # How long a spent account is left alone when the response did not say when the
@@ -68,9 +68,9 @@ def classify(status_code: int, headers: dict, now: datetime, *, error_text: Opti
     if status_code == 402:
         return BudgetUnavailable()
     if status_code == 429:
-        return ShortRateLimit(retry_after_seconds=_number(headers.get("retry-after")))
+        return ShortRateLimit(retry_after_seconds=parse_retry_after(headers.get("retry-after"), now))
     if status_code in (500, 502, 503, 529):
-        return ProviderUnavailable(retry_after_seconds=_number(headers.get("retry-after")))
+        return ProviderUnavailable(retry_after_seconds=parse_retry_after(headers.get("retry-after"), now))
     return Unknown(status_code=status_code)
 
 

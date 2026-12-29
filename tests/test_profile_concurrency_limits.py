@@ -194,14 +194,15 @@ def test_a_codex_profile_is_sent_no_more_turns_than_its_limit(store, monkeypatch
     assert sent == ["s", "s"] and not gw._slots["s"]
 
 
-def test_a_codex_body_closed_before_it_was_read_gives_its_slot_back(store, monkeypatch):
-    save_pool(Pool(profiles=[_codex()]))
+@pytest.mark.parametrize("limit", [1, None])
+def test_a_codex_body_closed_before_it_was_read_gives_its_slot_back(store, monkeypatch, limit):
+    save_pool(Pool(profiles=[_codex(max_concurrency=limit)]))
     _bridge(monkeypatch, [])
     gw = _gateway([])
 
     gw.handle("POST", "/v1/messages", {}, _turn(stream=True)).body_chunks.close()
 
-    assert not gw._slots["s"] and "s" not in gw._in_flight
+    assert not gw._slots.get("s") and not gw.serving_now_ids()
 
 
 @pytest.mark.parametrize("status, error, pinned", [
@@ -226,7 +227,7 @@ def test_an_exception_in_a_codex_turn_gives_its_slot_back(store, monkeypatch):
     with pytest.raises(OSError):
         gw.handle("POST", "/v1/messages", {}, _turn())
 
-    assert not gw._slots["s"] and "s" not in gw._in_flight
+    assert not gw._slots["s"] and not gw.serving_now_ids()
 
 
 def test_a_request_no_profile_can_be_sent_gives_its_slot_back(store, monkeypatch):
@@ -251,6 +252,23 @@ def test_a_failed_attempt_gives_its_slot_back(store):
 
     assert result.status == 503 and result.error != "profile_busy"
     assert not gw._slots.get("s")
+
+
+def test_a_turn_that_moves_on_after_an_error_gives_its_slot_back(store):
+    save_pool(Pool(profiles=[_server(max_concurrency=1), _backup()]))
+    sent = []
+
+    def transport(req):
+        sent.append(req.url)
+        return UpstreamResponse(status=500 if SERVER_URL in req.url else 200, headers={},
+                                body_chunks=iter([b"a"]), connection=_Conn())
+    gw = Gateway(transport=transport)
+    gw.SLOT_WAIT_SECONDS = 0.05
+
+    result = _drain(gw.handle("POST", "/v1/messages", {}, _turn()))
+
+    assert (result.status, result.profile_id, len(sent)) == (200, "b", 2)
+    assert not gw._slots["s"] and not gw.serving_now_ids()
 
 
 def test_only_a_turn_takes_a_slot(store):
@@ -436,7 +454,7 @@ def test_a_pinned_turn_keeps_waiting_for_its_own_profile_when_that_cools_down(st
     waiting, waited = _start_turns(gw, 1, forced_profile_id="s")
     time.sleep(0.1)
     with gw._lock:
-        gw._observe_network_failure("s", datetime.now(timezone.utc))
+        gw._observe_network_failure("s")
     time.sleep(0.4)
     assert waited == []
 
@@ -578,7 +596,7 @@ def test_an_exception_after_the_slot_was_taken_gives_it_back(store, monkeypatch,
             gw.handle("POST", "/v1/messages", {}, _turn())
 
     assert held_at_close == ([] if step == "_transport" else [1])
-    assert not gw._slots["s"] and "s" not in gw._in_flight
+    assert not gw._slots["s"] and not gw.serving_now_ids()
     assert _drain(gw.handle("POST", "/v1/messages", {}, _turn())).status == 200
 
 
@@ -800,6 +818,7 @@ def test_export_and_import_carry_both_limits(store):
     parsed = export_import.import_bundle(bundle, passphrase="a passphrase for tests")
     assert (parsed.profiles[0]["max_concurrency"], parsed.profiles[0]["background_max_concurrency"]) == (4, 2)
 
+    profile_repo.reset_all_profiles()
     export_import.apply_import(parsed, import_profiles=True, import_settings=False)
     imported = [p for p in load_pool().profiles if p.name == "Server"][-1]
     assert (imported.max_concurrency, imported.background_max_concurrency) == (4, 2)

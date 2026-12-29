@@ -83,6 +83,13 @@ def test_patch_settings_rejects_invalid_update_mode(running_server):
     assert status == 400
 
 
+@pytest.mark.parametrize("body", [[], "manual"])
+def test_patch_settings_rejects_a_body_that_is_no_object(running_server, body):
+    base, token, _ = running_server
+    status, answer = _request(f"{base}/api/settings", "PATCH", body, headers={"X-CSRF-Token": token})
+    assert (status, answer["message"]) == (400, "The settings must be a JSON object.")
+
+
 @pytest.mark.parametrize("padding,expected", [(0, 200), (1_000_000, 400)], ids=["read", "over-the-limit"])
 def test_patch_settings_reads_a_body_sent_in_chunks(running_server, padding, expected):
     base, token, _ = running_server

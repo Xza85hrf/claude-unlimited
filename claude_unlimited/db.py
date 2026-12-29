@@ -9,9 +9,11 @@ Three properties this module owes the rest of the daemon:
 
 * **It can never take the daemon down.** Opening, migrating or writing can all
   fail (a corrupt file, a full disk, a read-only home). Any such failure puts
-  the module in DEGRADED mode: `available()` goes False, reads return empty,
-  writes no-op, and the caller carries on. Activity lines and usage rows are
-  worth less than the request that was being served.
+  the module in DEGRADED mode: `available()` goes False, `query()` returns
+  empty, writes no-op, and the caller carries on. Activity lines and usage
+  rows are worth less than the request that was being served. A caller that
+  reports or enforces a figure uses `read()` instead, which raises StoreError:
+  "could not be read" must not reach it as "nothing recorded".
 * **It follows `config.APP_DIR` at call time**, never at import. The daemon has
   one directory for its whole run, but the test suite swaps `APP_DIR` per test,
   and a connection cached across that swap would read another test's database.
@@ -68,14 +70,14 @@ DB_BASENAME = "claude_unlimited.db"
 SCHEMA_VERSION = 5
 BUSY_TIMEOUT_MS = 5000
 
-# The one connection, and the path it was opened for. Guarded by _open_lock.
+# The one connection, and the path it was opened for. Changed under _use_lock.
 _entry: Optional[tuple] = None
-# Opening and migrating are serialized: the daemon starts several threads at
-# once, and on a brand-new database they would otherwise all run the first
-# migration concurrently — one wins, the rest hit "table already exists".
-_open_lock = threading.RLock()
-# Held around every WRITE (and open), because the one write connection is
-# shared. Reads take a pooled read-only handle instead and never touch it.
+# Held around every WRITE, because the one write connection is shared, and
+# around opening and closing it: closed under a running statement, it can take
+# the whole process down. The daemon starts several threads at once, and on a
+# brand-new database they would otherwise all run the first migration at once —
+# one wins, the rest hit "table already exists". Reads take a pooled read-only
+# handle instead and only wait here for the store to open.
 _use_lock = threading.RLock()
 # Degraded state is per database FILE, not per process. A poisoned file in one
 # APP_DIR must not disable a perfectly good store in another (the test suite
@@ -96,6 +98,10 @@ _usage_epoch = 0
 # The read pool: at most this many read-only handles, shared by every thread.
 # A handle is only ever borrowed for the length of one statement.
 READ_POOL_SIZE = 6
+
+
+class StoreError(sqlite3.Error):
+    """A read the store could not answer. Raised by `read()` only."""
 
 
 def path() -> Path:
@@ -215,7 +221,7 @@ _MIGRATIONS = [_migrate_to_1, _migrate_to_2, _migrate_to_3, _migrate_to_4,
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Caller holds `_open_lock`. The version is re-read here rather than
+    """Caller holds `_use_lock`. The version is re-read here rather than
     passed in, so a thread that waited on the lock sees what the winner did."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > SCHEMA_VERSION:
@@ -239,7 +245,11 @@ def connect() -> Optional[sqlite3.Connection]:
     """
     global _entry
     target = path()
-    with _open_lock:
+    # No lock for a store that is open: a read must not wait for a write.
+    cached = _entry
+    if cached is not None and cached[0] == target:
+        return cached[1]
+    with _use_lock:
         cached = _entry
         if cached is not None and cached[0] == target:
             return cached[1]
@@ -488,15 +498,25 @@ def _read_pool() -> Optional[_ReadPool]:
         return _pool
 
 
-def query(sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+def read(sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
     """A read, on a pooled read-only handle: it does not wait for the writer,
-    for a slow report, or for any other reader beyond the pool bound."""
+    for a slow report, or for any other reader beyond the pool bound. Raises
+    StoreError when the store cannot answer."""
     pool = _read_pool()
     if pool is None:
-        return []
+        raise StoreError(degraded_reason() or "the usage store is not available")
     try:
         return pool.run(sql, params)
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreError(f"{type(exc).__name__}: {exc}"[:200]) from exc
+
+
+def query(sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+    """read(), with a failure answered as no rows: for callers to which an
+    unreadable store and an empty one are the same thing."""
+    try:
+        return read(sql, params)
+    except StoreError:
         return []
 
 
@@ -512,7 +532,7 @@ def close_this_thread() -> None:
         if _pool is not None:
             _pool.close()
             _pool = None
-    with _open_lock:
+    with _use_lock:
         if _entry is not None:
             _close_entry(_entry[1])
             _entry = None

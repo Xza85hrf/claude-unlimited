@@ -1,6 +1,18 @@
+import atexit
+import os
+import shutil
 import socketserver
+import tempfile
 
 import pytest
+
+# Before the first import of claude_unlimited, which builds its paths from the
+# home directory at import. The fixtures below redirect them per test, and
+# monkeypatch puts them back at its end, so a thread that outlives its test
+# sees them as they were at import. That must not be the user's own directory.
+SUITE_HOME = tempfile.mkdtemp(prefix="cu-suite-home-")
+os.environ["HOME"] = os.environ["USERPROFILE"] = SUITE_HOME   # USERPROFILE: Path.home() on Windows
+atexit.register(shutil.rmtree, SUITE_HOME, ignore_errors=True)
 
 import claude_unlimited.config as config
 import claude_unlimited.notifications as notifications
@@ -155,3 +167,22 @@ def no_real_home(monkeypatch, tmp_path):
     home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
 
+
+@pytest.fixture
+def gateway_clock(monkeypatch):
+    """The gateway's wall clock, stopped. `clock.now += timedelta(...)` in a
+    fake transport is an upstream that takes that long to answer."""
+    import datetime as dt
+
+    import claude_unlimited.gateway as gateway
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.now
+
+    class clock:
+        now = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+
+    monkeypatch.setattr(gateway, "datetime", Clock)
+    return clock

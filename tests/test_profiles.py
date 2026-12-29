@@ -1,6 +1,7 @@
 import pytest
 
 import claude_unlimited.activity as activity
+import claude_unlimited.config as config
 import claude_unlimited.profiles as profiles
 
 
@@ -77,6 +78,9 @@ def test_create_oauth_profile_without_account_uuid_is_rejected(fake_store):
     "http://mac-mini.local:8000",        # an mDNS name
     "http://my-nas.lan:8080",
     "http://gateway.example.com",        # any host: plain http is the user's call
+    "http://model_server:65535",         # an underscore is common on a LAN
+    "http://b\u00fccher.example",          # not ASCII
+    "http://mac-mini.local.",            # an absolute name
 ])
 def test_an_api_profile_accepts_plain_http_to_any_address(fake_store, url):
     p = profiles.create_profile(name=f"Http {url}", kind="api",
@@ -87,6 +91,11 @@ def test_an_api_profile_accepts_plain_http_to_any_address(fake_store, url):
 @pytest.mark.parametrize("url", [
     "ftp://192.168.1.5",               # not http at all
     "http://",                         # no host
+    "http://box..lan:8000",            # a dot too many
+    "https://.example.com",
+    "http://box.lan:80800",            # no such port
+    "http://box.lan:80a",
+    "http://[::1:8000",                # the bracket is not closed
 ])
 def test_a_malformed_base_url_is_still_refused(fake_store, url):
     with pytest.raises(profiles.ValidationError):
@@ -101,6 +110,22 @@ def test_a_codex_profile_never_accepts_plain_http(url):
         profiles._validate_base_url(url, "codex")
     profiles._validate_base_url(url, "api")
     profiles._validate_base_url("https://my-gateway.example.com/v1", "codex")
+
+
+def test_a_mistyped_base_url_is_refused_on_an_edit_and_says_what_is_wrong(fake_store):
+    p = profiles.create_profile(name="Local", kind="api", credential="sk-ant-12345678",
+                                base_url="http://box.lan:8000")
+    with pytest.raises(profiles.ValidationError, match="host name or a port"):
+        profiles.update_profile(p.id, base_url="http://box..lan:8000")
+    assert profiles.list_profiles()[0].base_url == "http://box.lan:8000"
+
+
+def test_an_account_saved_with_a_bad_base_url_can_still_be_switched_off(fake_store):
+    p = profiles.create_profile(name="Local", kind="api", credential="sk-ant-12345678",
+                                base_url="http://box.lan:8000")
+    from dataclasses import replace
+    config.save_pool(config.Pool(profiles=[replace(p, base_url="http://box..lan:8000")]))
+    assert profiles.update_profile(p.id, enabled=False).enabled is False
 
 
 def test_create_api_profile_accepts_https_base_url(fake_store):
@@ -182,6 +207,28 @@ def test_update_credential_raw_stores_the_blob_as_is_and_stamps_credential_updat
     assert profiles.list_profiles()[0].credential_updated_at is not None
 
 
+@pytest.mark.parametrize("save", ["update_credential", "update_credential_raw"])
+def test_a_login_renewed_while_its_profile_was_removed_is_not_kept(fake_store, save):
+    gone = profiles.create_profile(name="Gone", kind="oauth", credential="sk-ant-12345678", account_uuid="u1")
+    stays = profiles.create_profile(name="Stays", kind="oauth", credential="sk-ant-87654321", account_uuid="u2")
+    profiles.delete_profile(gone.id)
+
+    for p in (gone, stays):
+        getattr(profiles, save)(p.id, "sk-ant-renewed")
+
+    assert fake_store.tokens == {stays.id: "sk-ant-renewed"}
+    said = [e.text for e in activity.list_events()]
+    assert not any(gone.id in text for text in said)
+    assert ("Stays credential refreshed" in said) == (save == "update_credential")
+
+
+def test_a_missing_config_file_costs_no_login(fake_store, tmp_path):
+    p = profiles.create_profile(name="X", kind="oauth", credential="sk-ant-12345678", account_uuid="u1")
+    (tmp_path / "config.json").unlink()
+    profiles.update_credential(p.id, "sk-ant-renewed")
+    assert fake_store.tokens == {p.id: "sk-ant-renewed"}
+
+
 def test_create_rolls_back_keychain_if_config_save_fails(fake_store, monkeypatch):
     def boom(pool):
         raise OSError("disk full")
@@ -215,6 +262,22 @@ def test_update_profile_changes_allowed_fields(fake_store):
     assert updated.priority == 2
     assert updated.switch_threshold == 95.0
     assert updated.enabled is False
+
+
+@pytest.mark.parametrize(("base_url", "shown"), [
+    ("https://gateway.example/v1/made-up-key-1234/anthropic", "https://gateway.example/…"),
+    ("https://me:made-up@key-1234@gateway.example:8443", "https://gateway.example:8443/…"),
+    ("https://gateway.example?key=made-up-key-1234", "https://gateway.example/…"),
+    ("https://gateway.example#made-up-key-1234", "https://gateway.example/…"),
+    ("http://[::1]:5566/", "http://[::1]:5566"),
+    ("http://127.0.0.1:5566", "http://127.0.0.1:5566"),
+    (None, "None"),
+])
+def test_activity_shows_the_server_of_a_base_url_and_nothing_more(fake_store, base_url, shown):
+    p = profiles.create_profile(name="Gateway", kind="api", credential="test-key-5678", base_url="https://old.example")
+    profiles.update_profile(p.id, priority=2, base_url=base_url)
+    assert activity.list_events()[0].meta == f"priority=2, base_url={shown}"
+    assert profiles.list_profiles()[0].base_url == base_url
 
 
 def test_update_profile_rejects_unknown_field(fake_store):
@@ -409,6 +472,56 @@ def test_reset_all_profiles_cleans_up_the_same_way(fake_store, tmp_path, monkeyp
     assert profiles.reset_all_profiles() == 1
     assert not claude_dir.exists()
     assert keychain == [str(claude_dir)]
+
+
+def test_a_reset_that_cannot_be_saved_keeps_every_login(fake_store, tmp_path, monkeypatch):
+    from claude_unlimited import unsaved_credentials
+
+    claude_dir = tmp_path / "claude-accounts" / "ddd"
+    claude_dir.mkdir(parents=True)
+    a = profiles.create_profile(name="A", kind="oauth", credential="sk-ant-12345678", account_uuid="u1")
+    b = profiles.create_profile(name="B", kind="api", credential="sk-ant-87654321")
+    profiles.update_profile(a.id, claude_config_dir=str(claude_dir))
+    unsaved_credentials.store(a.id, "A", "r0", "held-login", lambda: (_ for _ in ()).throw(OSError("locked")))
+
+    def full(pool):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(profiles, "save_pool", full)
+    with pytest.raises(OSError):
+        profiles.reset_all_profiles()
+
+    assert [p.id for p in profiles.list_profiles()] == [a.id, b.id]
+    assert fake_store.tokens == {a.id: "sk-ant-12345678", b.id: "sk-ant-87654321"}
+    assert claude_dir.exists()
+    assert unsaved_credentials.newer_than(a.id, "r0", lambda *args: None) == "held-login"
+
+
+def test_a_reset_deletes_the_other_logins_when_one_cannot_be_deleted(fake_store, monkeypatch):
+    a = profiles.create_profile(name="A", kind="api", credential="sk-ant-12345678")
+    profiles.create_profile(name="B", kind="api", credential="sk-ant-87654321")
+
+    def in_use(profile_id, delete=fake_store.delete_token):
+        if profile_id == a.id:
+            raise PermissionError(13, "The file is in use")
+        delete(profile_id)
+    monkeypatch.setattr(profiles.secret_store, "delete_token", in_use)
+    with pytest.raises(PermissionError):
+        profiles.reset_all_profiles()
+
+    assert profiles.list_profiles() == []
+    assert fake_store.tokens == {a.id: "sk-ant-12345678"}
+
+
+def test_reset_forgets_a_login_held_in_memory(fake_store):
+    from claude_unlimited import unsaved_credentials
+
+    a = profiles.create_profile(name="A", kind="oauth", credential="sk-ant-12345678", account_uuid="u1")
+    unsaved_credentials.store(a.id, "A", "r0", "held-login", lambda: (_ for _ in ()).throw(OSError("locked")))
+
+    assert profiles.reset_all_profiles() == 1
+
+    assert fake_store.tokens == {}
+    assert unsaved_credentials.newer_than(a.id, "r0", lambda *args: pytest.fail("nothing left to save")) is None
 
 
 def test_delete_still_succeeds_when_the_directory_is_already_gone(fake_store, tmp_path):

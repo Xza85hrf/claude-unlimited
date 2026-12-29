@@ -103,7 +103,7 @@ class ProfileRuntime:
     credential_seen: Optional[str] = None  # last config.Profile.credential_updated_at this runtime reacted to; see gateway.py's _sync_snapshot
     # Consecutive ShortRateLimit/ProviderUnavailable observations carrying no
     # retry_after_seconds, driving _cooldown_deadline's escalation. Reset to
-    # 0 by a successful UsageSnapshot, or by an observation that does carry a
+    # 0 by any successful answer, or by an observation that does carry a
     # retry_after_seconds.
     consecutive_unretryable_failures: int = 0
     budget_unavailable: bool = False
@@ -195,8 +195,12 @@ def must_leave(p: ProfileRuntime, now: datetime) -> bool:
     return bool(p.leave_on_fable_limit) and fable_spent(p, now)
 
 
-def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None) -> RoutingDecision:
-    current = _find(pool, pool.current_profile_id)
+def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None,
+           exclude: frozenset = frozenset()) -> RoutingDecision:
+    # `exclude` as in choose_for_new_branch: an account that refused this
+    # request can still be ELIGIBLE (it reports credits, or its reset time has
+    # already passed), and sticking to it would leave the others unasked.
+    current = None if pool.current_profile_id in exclude else _find(pool, pool.current_profile_id)
     if current is not None and current.state == ProfileState.ELIGIBLE \
             and not must_leave(current, now) and fits(current, fit):
         return RoutingDecision(profile_id=current.profile_id, reason="sticky")
@@ -205,6 +209,7 @@ def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None) 
         p
         for p in pool.profiles
         if p.state == ProfileState.ELIGIBLE and (p.automatic or p.profile_id == pool.current_profile_id)
+        and p.profile_id not in exclude
     ]
     # Over capacity is treated like not-ELIGIBLE, NOT like must_leave: a
     # spent Fable week has "serve anyway, the provider says no" as its honest
@@ -413,8 +418,10 @@ def _apply(p: ProfileRuntime, observation: Observation, now: datetime) -> Profil
     if isinstance(observation, AuthInvalid):
         return _replace(p, state=ProfileState.AUTH_INVALID)
 
-    if isinstance(observation, Unknown):
-        return p
+    if isinstance(observation, Unknown) and 200 <= observation.status_code < 300:
+        # Served, by a Profile that reports no usage (an API key): a success
+        # too, or one failure a day would add up to the longest cooldown.
+        return _replace(p, consecutive_unretryable_failures=0)
 
     return p
 
@@ -460,17 +467,23 @@ def spending_on_credits(p: ProfileRuntime) -> bool:
     return used is not None and used >= p.switch_threshold
 
 
+def quota_back_at(p: ProfileRuntime) -> Optional[datetime]:
+    """When a spent or draining Profile can serve again.
+
+    A week-spent account whose 5h reset is unknown waits for the weekly one.
+    When the week was the spent window, its reset is the one that matters."""
+    if p.kind == "codex" and (p.last_usage_percent_7d or 0) >= 100 and p.resets_at_7d is not None:
+        return max(p.resets_at, p.resets_at_7d) if p.resets_at else p.resets_at_7d
+    return p.resets_at
+
+
 def recover_expired_cooldowns(pool: PoolSnapshot, now: datetime) -> PoolSnapshot:
     """Moves any COOLDOWN/EXHAUSTED profile whose deadline has passed back to
     ELIGIBLE. Call this before choose() on each request boundary."""
 
     new_profiles = []
     for p in pool.profiles:
-        # A week-spent account whose 5h reset is unknown waits for the weekly one.
-        # When the week was the spent window, its reset is the one that matters.
-        week_full = p.kind == "codex" and (p.last_usage_percent_7d or 0) >= 100 and p.resets_at_7d is not None
-        deadline = max(p.resets_at, p.resets_at_7d) if (week_full and p.resets_at) else \
-            (p.resets_at_7d if week_full else p.resets_at)
+        deadline = quota_back_at(p)
         if p.state == ProfileState.COOLDOWN and p.cooldown_until is not None and now >= p.cooldown_until:
             new_profiles.append(_replace(p, state=ProfileState.ELIGIBLE, cooldown_until=None, budget_unavailable=False))
         elif p.state in (ProfileState.EXHAUSTED, ProfileState.DRAINING) and deadline is not None \

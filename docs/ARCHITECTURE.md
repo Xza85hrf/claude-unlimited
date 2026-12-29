@@ -78,7 +78,9 @@ kind is not verified on the others — this is the project's most repeated defec
   takes it, since the one it replaces is spent. A daemon that stops waits (10 s at most, after its
   open answers) for a refresh under way and retries failed saves; updates and dashboard restarts
   hold off while a login is unsaved.
-- `openai_translate.py` — pure Anthropic ⇄ OpenAI shape mapping, both directions.
+- `openai_translate.py` — pure Anthropic ⇄ OpenAI shape mapping, both directions. An image or
+  document inside a tool result goes out as user input after the results, since a function
+  call's output is only sure to take text; `gemini_translate.py` does the same.
 - `wire_formats.py` — which endpoint shape a Profile speaks, and how to translate to it.
 - `usage_tracking.py` — tees the response to count tokens without altering a byte of it.
 - `session_tokens.py` — the per-session credential behind `code --profile` and
@@ -100,7 +102,9 @@ kind is not verified on the others — this is the project's most repeated defec
   display cache: rotation state itself deliberately does not persist. The live branch pins
   do, so a running conversation keeps its account.
 - `usage_history.py` / `pricing.py` — per-request tokens, estimated cost, and the routing
-  decision that picked the account.
+  decision that picked the account. The reports read requests folded in SQL: by the
+  hour from a week up, by the minute for shorter ranges and where local time is not whole
+  hours from UTC.
 - `activity.py` — the append-only event log behind the Activity page.
 - `process_lock.py` — the lock behind `config.CONFIG_LOCK`, held on a file because the daemon
   and `add-account` / `reauth` are separate processes that write the same config.json.
@@ -137,8 +141,12 @@ kind is not verified on the others — this is the project's most repeated defec
 4. For `oauth`/`api` the request is relayed as-is; for `codex` it is translated.
 5. The response is classified into an `Observation` and folded back into rotation state.
 6. On quota exhaustion the next eligible Profile is tried, invisibly — the client sees one
-   request and one answer.
-7. The body streams back untouched while a tee counts tokens for the usage history.
+   request and one answer. The same goes for a rejected credential, a rate limit or a 5xx
+   from an API-key, Codex, Grok or Gemini Profile, unless the provider asks for a wait of
+   under ten seconds. With no other Profile free, the provider's own answer is relayed.
+7. The body streams back untouched while a tee counts tokens for the usage history. A
+   stream the provider breaks off gets an `error` event added at its end, and a JSON body cut
+   short is answered with an error status instead of its first half.
 
 The `codex` CLI's own requests (`cu codex`) take a separate route, `/codex/v1`, with
 their own pointer, so they never move the account Claude Code is on.
@@ -152,17 +160,24 @@ their own pointer, so they never move the account Claude Code is on.
 - On an account whose requests are translated, a body that is not a JSON object is answered
   with a 400. It says nothing about the account, so no Profile is cooled down for it.
 - A cooldown honours a real `Retry-After`; with none, it backs off exponentially, because
-  retrying a rate-limited endpoint every minute never lets the window clear.
+  retrying a rate-limited endpoint every minute never lets the window clear. Either way it
+  runs from the moment of the failure, not from the start of the request.
+  Any answered message starts the backoff over, also from a Profile that reports no usage.
 - A 529 or 503 from Anthropic is an overload of the API, not of one account. It is relayed
   as sent, and the Claude subscription that got it keeps its place, with no cooldown, unless
   an account of another kind (Codex, Grok, Gemini, API key) is eligible and can hold the
   request. Then it cools down as usual, so the client's retry goes there. A session pinned
   with `--profile` always keeps its account.
+- A network error or timeout on the way to Anthropic is treated the same: every Claude
+  subscription uses the same address, so the request gets a 503 to retry and the account
+  keeps its place, unless an account of another kind can take over.
 - When a window resets, the Profile rejoins rotation automatically.
 - A turn that finds no Profile able to serve, while one is only cooling down and back within
   20 seconds, waits for it once instead of getting a 503, or instead of being told to compact
   because the accounts that are free cannot hold the conversation. Waiting turns resume a
   random moment apart, up to 2 seconds after the cooldown ends.
+- A turn refused with a 503 says for each Profile why it cannot serve and which one is back
+  first, in the answer, in `Retry-After` and in Activity.
 - An account whose credential was rejected shows "needs re-auth" and tries its own refresh
   token to recover, rather than waiting for a manual re-login.
 - An `api` or `codex` Profile with `max_concurrency` takes at most that many turns at once; with
@@ -257,6 +272,15 @@ and pauses the provider; 401/403 backs off 1 h → 24 h without touching the Pro
 other failures 5 min → 1 h. Backoff persists in `usage_probe_state.json`. Tokens are
 refreshed only through the existing per-Profile refresh clocks. The same tick backfills a missing Claude plan (`daemon._backfill_plan`): the read-only profile lookup the add flows use, at most one per tick and once per 24 h per account (`Scheduler.claim_plan_lookup`, attempt time persisted), skipping disabled, auth-invalid, setup-token, Codex and API accounts. Off switch:
 `Settings.keep_usage_fresh`.
+
+The same loop reads every enabled api Profile's `health_url` on each 30-second tick while the
+user is present, whatever `keep_usage_fresh` says (`daemon._run_health_checks`,
+`upstream.check_health`: GET, no credential, no redirect followed, 5 s for the whole read, only
+the status code kept; `net_scope.validate_health_url` holds it to `base_url`'s host).
+`Gateway.record_health` cools the Profile down after two failed reads in a row and lifts that
+once a read passes. It never takes out the last Profile that can serve, and
+`_sync_snapshot` puts a cooled one back when the others stop being able to, or when its
+`health_url` is cleared. This cooldown is not carried across a restart.
 
 ## Usage tracking
 

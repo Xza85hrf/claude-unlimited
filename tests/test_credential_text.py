@@ -3,6 +3,7 @@ One saved earlier takes its own account out, not the whole pool, and is never
 printed."""
 import http.client
 import json
+import time
 
 import pytest
 
@@ -111,9 +112,12 @@ def test_the_error_log_never_quotes_a_header_http_client_refused(running_proxy_s
             pass
     monkeypatch.setattr("claude_unlimited.upstream.open_connection", lambda *a: NoSocket("127.0.0.1", 9))
     monkeypatch.setattr(daemon._gateway, "_transport", send)
-    with pytest.raises((http.client.HTTPException, ConnectionError)):
-        _messages(running_proxy_server, "s")
-    log = capsys.readouterr().err
+    status, answer = _messages(running_proxy_server, "s")
+    assert status == 500 and b"PASTED" not in answer
+    log, until = "", time.monotonic() + 5   # written after the answer, on the connection's own thread
+    while "withheld" not in log and time.monotonic() < until:
+        log += capsys.readouterr().err
+        time.sleep(0.02)
     assert "ValueError: text withheld" in log and "PASTED" not in log
 
 

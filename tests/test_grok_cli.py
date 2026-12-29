@@ -185,7 +185,8 @@ def test_seeding_copies_the_users_config_once_and_never_writes_their_home(tmp_pa
     home = tmp_path / "app" / "grok-home"
     grok_cli.seed_home(home, user_home=user)
     assert (home / "config.toml").read_text() == "theme = 'dark'\n" and not (home / "auth.json").exists()
-    assert (home / "config.toml").stat().st_mode & 0o777 == 0o600      # it can hold a token: owner-only
+    if os.name == "posix":
+        assert (home / "config.toml").stat().st_mode & 0o777 == 0o600      # it can hold a token: owner-only
     (home / "config.toml").write_text("edited")
     grok_cli.seed_home(home, user_home=user)
     assert (home / "config.toml").read_text() == "edited"                  # never overwritten
@@ -550,3 +551,26 @@ def test_add_grok_account_warns_about_the_identity_before_it_signs_in(monkeypatc
     assert "may go against their terms" in out
     assert "limited or restricted" in out
     assert order and order[0][1][:2] == ["grok", "login"]
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_cooldown_runs_from_the_failure_not_from_the_request(env, monkeypatch, gateway_clock, answers):
+    _pool()
+    sent = []
+
+    def fake_send(*args, **kwargs):
+        sent.append(1)
+        if len(sent) > 1:
+            return 200, OK_HEADERS, FakeResp(COMPLETED), FakeConn()
+        gateway_clock.now += timedelta(seconds=120)
+        if not answers:
+            raise TimeoutError("timed out")
+        return 503, {}, FakeResp(b"busy"), FakeConn()
+
+    monkeypatch.setattr(grok_cli, "send", fake_send)
+    gw = Gateway()
+    gw.runtime_snapshot()
+    gw._observe("b", gateway_module.ShortRateLimit(retry_after_seconds=60), gateway_clock.now)
+    result = gw.handle_grok_cli(*_request())
+    assert (result.status, result.profile_id) == (200, "b")   # b's own cooldown ended while a hung
+    assert gw._runtime["a"].cooldown_until > gateway_clock.now

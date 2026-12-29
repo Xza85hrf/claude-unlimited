@@ -120,6 +120,7 @@ def _message_to_input_items(message: dict) -> list[dict]:
 
     items: list[dict] = []
     text_parts: list[dict] = []
+    attached: list[dict] = []   # images and documents this message's tool results returned
 
     def _flush_text():
         if text_parts:
@@ -134,6 +135,8 @@ def _message_to_input_items(message: dict) -> list[dict]:
             text_parts.append(_text_part(role, block.get("text", "")))
         elif block_type == "image":
             text_parts.append(_image_part(block))
+        elif block_type == "document":
+            text_parts.extend(_document_parts(block))
         elif block_type == "tool_use":
             # A prior assistant turn's tool call must be its own input item
             # (OpenAI's function_call shape), not folded into a message's
@@ -149,13 +152,20 @@ def _message_to_input_items(message: dict) -> list[dict]:
             # Anthropic's tool_result maps to OpenAI's function_call_output,
             # keyed by the same call id (Anthropic names it tool_use_id).
             _flush_text()
+            output = _tool_result_text(block.get("content"), attached)
+            if block.get("is_error"):
+                # OpenAI has no field for a failed call.
+                output = f"The tool call failed:\n{output}" if output else "The tool call failed."
             items.append({
                 "type": "function_call_output",
                 "call_id": block.get("tool_use_id", ""),
-                "output": _tool_result_text(block.get("content")),
+                "output": output,
             })
         # Any other block type is skipped rather than raised on: losing one
         # unrecognized content block beats failing the whole request.
+    for number, block in enumerate(attached, 1):
+        text_parts.append({"type": "input_text", "text": f"Attachment {number}:"})
+        text_parts.extend([_image_part(block)] if block["type"] == "image" else _document_parts(block))
     _flush_text()
     return items
 
@@ -188,15 +198,80 @@ def _image_part(block: dict) -> dict:
     return {"type": "input_text", "text": "[image omitted — unrecognized source shape]"}
 
 
-def _tool_result_text(content) -> str:
+def document_text(block: dict) -> Optional[str]:
+    """The text of a document block that is plain text already, else None."""
+    source = block.get("source") or {}
+    text = source.get({"text": "data", "content": "content"}.get(source.get("type"), ""))
+    if not isinstance(text, str):
+        return None
+    title = block.get("title")
+    return f"[Document: {title}]\n{text}" if title else text
+
+
+def _document_parts(block: dict) -> list[dict]:
+    source = block.get("source") or {}
+    text = document_text(block)
+    if text is not None:
+        return [{"type": "input_text", "text": text}]
+    if source.get("type") == "base64":
+        name = str(block.get("title") or "document")
+        media_type = source.get("media_type", "application/pdf")
+        return [{"type": "input_file",
+                 "filename": name if name.lower().endswith(".pdf") else f"{name}.pdf",
+                 "file_data": f"data:{media_type};base64,{source.get('data', '')}"}]
+    if source.get("type") == "url":
+        return [{"type": "input_file", "file_url": source.get("url", "")}]
+    if source.get("type") == "content" and isinstance(source.get("content"), list):
+        return [_image_part(b) if b.get("type") == "image" else {"type": "input_text", "text": b.get("text", "")}
+                for b in source["content"] if isinstance(b, dict) and b.get("type") in ("text", "image")]
+    return [{"type": "input_text", "text": "[document omitted — unrecognized source shape]"}]
+
+
+def attach_media(block: dict, attached: list[dict]) -> str:
+    """The line that stands in a tool result for an image or a document.
+
+    A function call's output is only sure to take text, so the block itself
+    goes into `attached`, and the caller sends it as user input after the
+    message's tool results. A document that is plain text needs no detour."""
+    text = document_text(block) if block["type"] == "document" else None
+    if text is not None:
+        return text
+    attached.append(block)
+    return f"[Attachment {len(attached)} ({block['type']}): it follows the tool results.]"
+
+
+def _tool_result_text(content, attached: list[dict]) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        # The rest goes as JSON: a tool search answers with tool_reference
+        # blocks, and only they say which tools it loaded.
+        parts = [b.get("text", "") if b.get("type") == "text"
+                 else attach_media(b, attached) if b.get("type") in ("image", "document")
+                 else json.dumps(b) for b in content if isinstance(b, dict)]
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def leave_media_out(provider_body: dict) -> bool:
+    """Puts a note in place of every image and file of a translated request,
+    OpenAI's shape or Gemini's. False when it holds none."""
+    note = "[An image or document was here. This model did not accept it.]"
+    found = False
+    for item in provider_body.get("input") or []:
+        for part in item.get("content") or []:
+            if part.get("type") in ("input_image", "input_file"):
+                part.clear()
+                part.update({"type": "input_text", "text": note})
+                found = True
+    for content in provider_body.get("contents") or []:
+        for part in content.get("parts") or []:
+            if part.pop("inlineData", None) is not None:
+                part["text"] = note
+                found = True
+    return found
 
 
 # Tools Anthropic runs on its own servers rather than handing back to the
@@ -390,6 +465,36 @@ def _provider_error(error) -> dict:
             "message": str(error.get("message") or f"The provider reported an error ({code.strip() or 'no reason'}).")}
 
 
+# Anthropic's error type for each HTTP status (platform.claude.com/docs/en/api/errors).
+# 503 is not in that list; daemon.py calls it an overload too.
+_ERROR_TYPES = {
+    401: "authentication_error", 402: "billing_error", 403: "permission_error",
+    404: "not_found_error", 409: "conflict_error", 413: "request_too_large",
+    429: "rate_limit_error", 503: "overloaded_error", 504: "timeout_error",
+    529: "overloaded_error",
+}
+
+
+def error_from_answer(status: int, text: str) -> dict:
+    """A provider's non-2xx answer as Anthropic's error body: the type follows
+    the status, the message is the provider's sentence without the JSON around
+    it. A body in no known shape (an HTML page) is passed on as it is."""
+    message = text
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        # {"error": {"message": ...}} (OpenAI, Google), {"error": ...} (xAI),
+        # {"detail": ...} (the ChatGPT backend).
+        error = parsed.get("error")
+        sentence = error.get("message") if isinstance(error, dict) else error or parsed.get("detail")
+        if isinstance(sentence, str) and sentence.strip():
+            message = sentence
+    kind = _ERROR_TYPES.get(status) or ("invalid_request_error" if status < 500 else "api_error")
+    return {"type": "error", "error": {"type": kind, "message": message.strip()[:2000] or f"HTTP {status}"}}
+
+
 @dataclass
 class _Block:
     """One output item of the provider's that becomes a content block."""
@@ -415,6 +520,10 @@ class ResponseTranslator:
     content_block_delta events as they arrive, never buffered to
     completion.
 
+    The Responses API has no stop sequences, so they are applied here: the
+    text ends before the first one, and the rest of the provider's answer is
+    read only for its usage.
+
     With parallel tool calls the provider may mix the events of several items,
     while an Anthropic stream has one block open at a time. The first open
     item goes out live; what arrives for a later one waits until the items
@@ -434,6 +543,9 @@ class ResponseTranslator:
     reasoning_items: list = field(default_factory=list)
     call_ids: list = field(default_factory=list)
     text: str = ""
+    stop_sequences: list = field(default_factory=list)
+    _held: str = ""                       # text that may be the start of one
+    _stopped_by: Optional[str] = None
 
     def anchors(self) -> list[str]:
         from .codex_state import anchor_for_call, anchor_for_text
@@ -441,6 +553,9 @@ class ResponseTranslator:
 
     def feed(self, event: dict) -> Iterator[bytes]:
         event_type = event.get("type", "")
+        if self._stopped_by is not None and event_type not in (
+                "response.completed", "response.incomplete", "response.failed", "error"):
+            return
         response = event.get("response") or {}
         if event_type == "response.created":
             yield from self._start_message(event)
@@ -503,6 +618,10 @@ class ResponseTranslator:
                                "The provider's stream ended before the answer was complete."})
 
     def _fail(self, error: dict) -> Iterator[bytes]:
+        if self._stopped_by is not None:
+            # The client already has the whole answer up to the stop.
+            yield from self._finish({}, stop_reason=None)
+            return
         self.finished = True
         # The client keeps nothing of this turn, so there is nothing to replay
         # its reasoning before.
@@ -590,6 +709,12 @@ class ResponseTranslator:
         each time it is done."""
         while self._blocks:
             block = self._blocks[0]
+            if block.kind == "text" and self.stop_sequences:
+                text = self._until_stop_sequence("".join(block.waiting), last=block.done)
+                block.waiting = [text] if text else []
+                if self._stopped_by is not None:
+                    block.done = True
+                    del self._blocks[1:]
             # Text is opened only once some arrives. A message item that
             # produces none — the model went straight to a tool call, or the
             # turn ended early — would otherwise become an empty text block,
@@ -613,6 +738,21 @@ class ResponseTranslator:
             if block.started:
                 yield self._sse("content_block_stop", {"type": "content_block_stop", "index": self._index})
             self._blocks.pop(0)
+
+    def _until_stop_sequence(self, text: str, *, last: bool) -> str:
+        """What of the text can go out now: up to a stop sequence, or up to
+        where one may have begun."""
+        text, self._held = self._held + text, ""
+        found = [(text.index(s), s) for s in self.stop_sequences if s in text]
+        if found:
+            end, self._stopped_by = min(found)
+        elif last:
+            end = len(text)
+        else:
+            end = len(text) - max((n for s in self.stop_sequences for n in range(1, len(s))
+                                   if text.endswith(s[:n])), default=0)
+            self._held = text[end:]
+        return text[:end]
 
     def _start_block(self, block: _Block) -> Iterator[bytes]:
         self._index += 1
@@ -649,10 +789,12 @@ class ResponseTranslator:
             cache_creation_input_tokens=0,
             reasoning_tokens=int(out_details.get("reasoning_tokens", 0) or 0),
         )
+        if self._stopped_by is not None:
+            stop_reason = "stop_sequence"
         final_stop_reason = stop_reason or ("tool_use" if self.call_ids else "end_turn")
         yield self._sse("message_delta", {
             "type": "message_delta",
-            "delta": {"stop_reason": final_stop_reason, "stop_sequence": None},
+            "delta": {"stop_reason": final_stop_reason, "stop_sequence": self._stopped_by},
             "usage": {"input_tokens": self.usage.input_tokens, "output_tokens": self.usage.output_tokens,
                       "cache_read_input_tokens": self.usage.cache_read_input_tokens,
                       "cache_creation_input_tokens": self.usage.cache_creation_input_tokens,
@@ -729,7 +871,9 @@ def assemble_message_from_sse(chunks: Iterator[bytes]) -> dict:
                 elif delta.get("type") == "input_json_delta":
                     partial_json.setdefault(index, []).append(delta.get("partial_json", ""))
             elif kind == "message_delta":
-                message["stop_reason"] = (event.get("delta") or {}).get("stop_reason", message["stop_reason"])
+                delta = event.get("delta") or {}
+                message["stop_reason"] = delta.get("stop_reason", message["stop_reason"])
+                message["stop_sequence"] = delta.get("stop_sequence")
                 message["usage"].update(event.get("usage") or {})
 
     if failure is not None or not started:

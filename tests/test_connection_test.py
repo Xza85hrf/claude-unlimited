@@ -5,6 +5,7 @@ import pytest
 from claude_unlimited import connection_test
 from claude_unlimited.config import Pool, Profile, save_pool
 from claude_unlimited.upstream import UpstreamResponse
+from test_openai_bridge import FakeHTTPResponse, _cred, _install_fake_connections, _sse_body
 
 
 class FakeConnection:
@@ -114,6 +115,52 @@ def test_network_failure_raises_connection_test_error(pool_env, monkeypatch):
 
     with pytest.raises(connection_test.ConnectionTestError):
         connection_test.test_connection("a")
+
+
+CREATED = {"type": "response.created", "response": {"model": "gpt-6-luna"}}
+DELTA = {"type": "response.output_text.delta", "delta": "pong"}
+
+
+def _test_a_chatgpt_account(monkeypatch, response):
+    save_pool(Pool(profiles=[Profile(id="c", name="C", kind="codex", automatic=True, enabled=True,
+                                     auth_mode="chatgpt_subscription")]))
+    monkeypatch.setattr(connection_test, "secret_store", FakeSecretStore({"c": _cred()}))
+    conns = _install_fake_connections(monkeypatch, [response])
+    return connection_test.test_connection("c"), conns[0]
+
+
+@pytest.mark.parametrize("events,message", [
+    ([CREATED, {"type": "response.failed", "response": {"error": {
+        "code": "insufficient_quota", "message": "You exceeded your current quota."}}}],
+     "You exceeded your current quota."),
+    ([CREATED], "The provider's stream ended before the answer was complete."),
+])
+def test_a_stream_that_fails_after_its_200_is_not_a_working_connection(pool_env, monkeypatch, events, message):
+    result, _ = _test_a_chatgpt_account(
+        monkeypatch, FakeHTTPResponse(200, {"x-codex-plan-type": "plus"}, _sse_body(events)))
+    assert result["ok"] is False
+    assert (result["status"], result["message"]) == (200, message)
+    assert result["headers"] == {"x-codex-plan-type": "plus"}     # the account's usage is read from these
+
+
+def test_the_test_ends_with_the_first_piece_of_the_answer(pool_env, monkeypatch):
+    # A whole answer can take long: ChatGPT is not told max_tokens.
+    left = [CREATED, {"type": "response.output_item.added", "item": {"type": "message"}}, DELTA, DELTA, DELTA]
+
+    class EventByEvent(FakeHTTPResponse):
+        def read1(self, n):
+            return _sse_body([left.pop(0)])
+
+    result, conn = _test_a_chatgpt_account(monkeypatch, EventByEvent(200, {}, b""))
+    assert left == [DELTA, DELTA] and conn.closed
+    assert result["ok"] is True
+    assert result["model"] == "gpt-6-luna"     # the one that answered
+
+
+def test_an_answer_that_is_complete_without_a_text_still_counts(pool_env, monkeypatch):
+    result, _ = _test_a_chatgpt_account(monkeypatch, FakeHTTPResponse(200, {}, _sse_body([
+        CREATED, {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}])))
+    assert result["ok"] is True
 
 
 @pytest.mark.parametrize("force,default,expected", [

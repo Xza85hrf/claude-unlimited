@@ -1,15 +1,19 @@
+import http.client
 import json
+import socket
+import ssl
 import time
 import time as real_time
 from datetime import datetime, timedelta, timezone
-
+from email.utils import format_datetime
 
 import pytest
 
 import claude_unlimited.gateway as gateway_module
+from claude_unlimited import upstream
 from claude_unlimited.config import Pool, Profile, save_pool
 from claude_unlimited.gateway import Gateway
-from claude_unlimited.observation import AuthInvalid, ModelWindow, ProviderUnavailable, UsageSnapshot
+from claude_unlimited.observation import AuthInvalid, ModelWindow, ProviderUnavailable, ShortRateLimit, UsageSnapshot
 from claude_unlimited.proxy import MESSAGES_MAX_REQUEST_BYTES
 from claude_unlimited.router import ProfileState
 from claude_unlimited.upstream import UpstreamResponse
@@ -87,7 +91,7 @@ def test_a_network_error_is_retried_once_on_the_same_profile_before_cooling_it(p
 
 def test_a_network_error_on_the_last_profile_cools_it_only_seconds(pool_env):
     from datetime import datetime, timedelta, timezone
-    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
     gw = Gateway(transport=lambda req: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
     gw.handle("POST", "/v1/messages", {}, b"{}")
     rt = gw.runtime_snapshot()["a"]
@@ -161,11 +165,11 @@ def test_the_wait_does_not_use_up_a_rotation_attempt(pool_env, monkeypatch):
     monkeypatch.setattr(gateway_module, "COOLDOWN_WAIT_SPREAD_SECONDS", 0.05)
     ids = ["a", "b", "c", "d"]
     monkeypatch.setattr(gateway_module, "secret_store", FakeSecretStore({i: f"tok-{i}" for i in ids}))
-    save_pool(Pool(profiles=[Profile(id=i, name=i.upper(), kind="oauth", priority=n, automatic=True, enabled=True)
+    save_pool(Pool(profiles=[Profile(id=i, name=i.upper(), kind="api", priority=n, automatic=True, enabled=True)
                              for n, i in enumerate(ids, 1)]))
 
     def transport(req):
-        if "tok-d" not in str(req.headers.get("Authorization")):
+        if "tok-d" not in str(req.headers):
             raise ConnectionRefusedError("refused")
         return fake_response(200)
 
@@ -199,7 +203,7 @@ def test_a_manual_only_account_is_waited_for_only_where_rotation_may_pick_it(poo
 def test_a_network_error_with_another_profile_left_keeps_the_normal_cooldown(pool_env):
     from datetime import datetime, timedelta, timezone
     save_pool(Pool(profiles=[
-        Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
 
@@ -216,6 +220,57 @@ def test_a_network_error_with_another_profile_left_keeps_the_normal_cooldown(poo
     assert rt.cooldown_until >= datetime.now(timezone.utc) + timedelta(seconds=20)
 
 
+def _api(pid, priority):
+    return Profile(id=pid, name=pid.upper(), kind="api", priority=priority, automatic=True, enabled=True)
+
+
+@pytest.mark.parametrize("answer, seconds, pause", [(None, 120, 30), (429, 3, 2)])
+def test_a_cooldown_runs_from_the_failure_not_from_the_request(pool_env, gateway_clock, answer, seconds, pause):
+    save_pool(Pool(profiles=[_api("a", 1), _api("b", 2)]))
+
+    def transport(req):
+        if req.headers["x-api-key"] != "tok-a":
+            return fake_response(200)
+        gateway_clock.now += timedelta(seconds=seconds)
+        if answer is None:
+            raise TimeoutError("timed out")
+        return fake_response(answer, {"retry-after": str(pause)})
+
+    gw = Gateway(transport=transport)
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert gw._runtime["a"].cooldown_until == gateway_clock.now + timedelta(seconds=pause)
+
+
+def test_a_retry_after_date_is_kept_however_late_the_answer_came(pool_env, gateway_clock):
+    save_pool(Pool(profiles=[_api("a", 1), _api("b", 2)]))
+    back = gateway_clock.now + timedelta(seconds=300)
+
+    def transport(req):
+        if req.headers["x-api-key"] != "tok-a":
+            return fake_response(200)
+        gateway_clock.now += timedelta(seconds=100)
+        return fake_response(429, {"retry-after": format_datetime(back, usegmt=True)})
+
+    gw = Gateway(transport=transport)
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert gw._runtime["a"].cooldown_until == back
+
+
+def test_an_account_whose_cooldown_ends_during_a_timeout_takes_the_request(pool_env, gateway_clock):
+    save_pool(Pool(profiles=[_api("a", 1), _api("b", 2)]))
+
+    def transport(req):
+        if req.headers["x-api-key"] == "tok-b":
+            return fake_response(200)
+        gateway_clock.now += timedelta(seconds=120)
+        raise TimeoutError("timed out")
+
+    gw = Gateway(transport=transport)
+    gw.runtime_snapshot()
+    gw._observe("b", ShortRateLimit(retry_after_seconds=60), gateway_clock.now)
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").profile_id == "b"
+
+
 def test_no_profile_after_an_upstream_529_is_reported_as_overloaded(pool_env):
     # An API key account: a Claude subscription keeps its place (below).
     save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
@@ -224,6 +279,119 @@ def test_no_profile_after_an_upstream_529_is_reported_as_overloaded(pool_env):
     assert first.status == 529                       # the raw upstream answer is relayed unchanged
     second = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert second.status == 503 and second.error == "upstream_overloaded"
+
+
+@pytest.mark.parametrize("status", [401, 429, 500, 502, 503, 529])
+def test_api_refusal_moves_the_same_request_to_the_next_profile(pool_env, monkeypatch, status):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+    calls = []
+    closed = []
+    refusal = fake_response(status, body=b"refused")
+    monkeypatch.setattr(refusal.connection, "close", lambda: closed.append(True))
+
+    def transport(req):
+        if "x-api-key" in req.headers:
+            calls.append("a")
+            return refusal
+        assert closed == [True]
+        calls.append("b")
+        return fake_response(200)
+
+    gw = Gateway(transport=transport)
+    for _ in range(3):
+        result = gw.handle("POST", "/v1/messages", {}, b"{}")
+        assert (result.status, result.profile_id) == (200, "b")
+        assert b"".join(result.body_chunks) == b"ok"
+    assert calls == ["a", "b", "b", "b"]
+    expected = ProfileState.AUTH_INVALID if status == 401 else ProfileState.COOLDOWN
+    assert gw.runtime_snapshot()["a"].state == expected
+    assert not gw.serving_now_ids()
+
+
+@pytest.mark.parametrize("status, pinned", [
+    (400, False), (404, False), (413, False), (422, False),
+    (401, True), (429, True), (502, True),
+])
+def test_api_refusal_is_relayed_for_request_errors_or_explicit_pins(pool_env, status, pinned):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+
+    def transport(req):
+        assert "x-api-key" in req.headers
+        return fake_response(status, body=b"refused")
+
+    gw = Gateway(transport=transport)
+    result = gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="a" if pinned else None)
+    assert (result.status, result.profile_id) == (status, "a")
+    assert b"".join(result.body_chunks) == b"refused"
+
+
+@pytest.mark.parametrize("retry_after, served_by", [("2", "a"), ("60", "b")])
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_wait_of_seconds_stays_with_the_account(pool_env, status, retry_after, served_by):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+    gw = Gateway(transport=lambda req: fake_response(status, {"retry-after": retry_after})
+                 if "x-api-key" in req.headers else fake_response(200))
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert (result.status, result.profile_id) == ((status, "a") if served_by == "a" else (200, "b"))
+
+
+@pytest.mark.parametrize("path, b_automatic", [("/v1/messages/count_tokens", True), ("/v1/messages", False)])
+def test_a_500_stays_with_the_account_off_a_turn_or_with_only_a_manual_one_left(pool_env, path, b_automatic):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=b_automatic, enabled=True),
+    ]))
+    gw = Gateway(transport=lambda req: fake_response(500))
+    result = gw.handle("POST", path, {}, b"{}")
+    assert (result.status, result.profile_id) == (500, "a")
+    assert gw.runtime_snapshot()["a"].state == ProfileState.ELIGIBLE
+
+
+def test_a_500_is_not_reported_as_an_overload_when_the_next_account_fails_too(pool_env):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+
+    def transport(req):
+        if "x-api-key" in req.headers:
+            return fake_response(500)
+        raise ConnectionRefusedError("refused")
+
+    assert Gateway(transport=transport).handle("POST", "/v1/messages", {}, b"{}").error == "upstream_unreachable"
+
+
+@pytest.mark.parametrize("distribute", [False, True])
+def test_api_server_error_from_the_last_available_profile_is_relayed(pool_env, distribute):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="api", priority=2, automatic=True, enabled=True),
+    ]))
+    calls = []
+
+    def transport(req):
+        first = req.headers["x-api-key"] == "tok-a"
+        calls.append("a" if first else "b")
+        return fake_response(500 if first else 502, body=b"refused")
+
+    gw = Gateway(transport=transport)
+    headers = {"x-claude-code-session-id": "s1"}
+    result = gw.handle("POST", "/v1/messages", headers, b"{}", distribute=distribute)
+    assert (result.status, result.profile_id) == (502, "b")
+    assert b"".join(result.body_chunks) == b"refused"
+    assert calls == ["a", "b"]
+    assert gw.runtime_snapshot()["b"].state == ProfileState.ELIGIBLE
+    if distribute:
+        assert [pin["profile_id"] for pin in gw.branch_pins()] == ["b"]
 
 
 OVERLOADED = b'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
@@ -266,6 +434,87 @@ def test_an_overload_is_one_activity_line_until_the_interval_passes(pool_env, mo
     assert len(recorded) == 2
 
 
+@pytest.mark.parametrize("path, streak", [("/v1/messages", 1), ("/v1/messages/count_tokens", 2)])
+def test_only_an_answered_message_ends_the_backoff_of_an_api_key(pool_env, path, streak):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
+    answers = iter([503, 200, 503])
+    gw = Gateway(transport=lambda req: fake_response(next(answers)))
+    for asked in ("/v1/messages", path, "/v1/messages"):
+        gw._runtime = {pid: gateway_module.replace(rt, state=ProfileState.ELIGIBLE, cooldown_until=None)
+                       for pid, rt in gw._runtime.items()}   # the cooldown has run out
+        gw.handle("POST", asked, {}, b"{}")
+    assert gw.runtime_snapshot()["a"].consecutive_unretryable_failures == streak
+
+
+def _broken_off():
+    def chunks():
+        yield b"{"
+        raise ConnectionResetError("cut")
+    return UpstreamResponse(status=400, headers={}, body_chunks=chunks(), connection=FakeConnection())
+
+
+def _raise(exc):
+    raise exc
+
+
+@pytest.mark.parametrize("fail", [lambda: _raise(TimeoutError("timed out")),
+                                  lambda: _raise(ConnectionRefusedError("refused")), _broken_off])
+@pytest.mark.parametrize("pinned", [None, "a"])
+def test_out_of_reach_a_claude_only_pool_keeps_every_account(pool_env, fail, pinned):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+    asked, down = [], [True]
+
+    def transport(req):
+        asked.append(req.headers.get("Authorization"))
+        return fail() if down[0] else fake_response(200)
+
+    gw = Gateway(transport=transport)
+    result = gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id=pinned)
+    assert (result.status, result.error) == (503, "upstream_unreachable")
+    assert "Could not reach Anthropic" in result.error_detail
+    assert set(asked) == {"Bearer tok-a"}                      # b was not tried: it uses the same address
+    assert gw.serving_now_ids() == set()
+    assert {rt.state for rt in gw.runtime_snapshot().values()} == {ProfileState.ELIGIBLE}
+    down[0] = False
+    again = gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id=pinned)
+    assert (again.status, again.profile_id) == (200, "a")      # served at once when the network is back
+
+
+def test_out_of_reach_a_request_still_goes_to_an_account_of_another_kind(pool_env):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="api", base_url="https://api.example.com", priority=2, automatic=True, enabled=True),
+    ]))
+    gw = Gateway(transport=lambda req: fake_response(200) if "example.com" in req.url
+                 else _raise(ConnectionRefusedError("refused")))
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert (result.status, result.profile_id) == (200, "b")
+    assert gw.runtime_snapshot()["a"].state == ProfileState.COOLDOWN
+
+
+def test_out_of_reach_an_api_key_still_cools_down_even_pinned(pool_env):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
+    gw = Gateway(transport=lambda req: _raise(ConnectionRefusedError("refused")))
+    assert gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="a").error == "upstream_unreachable"
+    assert gw.runtime_snapshot()["a"].state == ProfileState.COOLDOWN
+
+
+def test_out_of_reach_is_one_activity_line_of_its_own(pool_env, monkeypatch):
+    recorded = []
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: recorded.append(text))
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    answers = iter([529, None, None, 529])
+    gw = Gateway(transport=lambda req: fake_response(status) if (status := next(answers))
+                 else _raise(TimeoutError("timed out")))
+    for _ in range(4):
+        gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert recorded == ["A — Anthropic is overloaded (HTTP 529)", "A — could not reach Anthropic"]
+
+
 def test_rotates_transparently_on_quota_exhausted_without_client_seeing_it(pool_env):
     save_pool(Pool(profiles=[
         Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
@@ -289,6 +538,56 @@ def test_rotates_transparently_on_quota_exhausted_without_client_seeing_it(pool_
     assert len(calls) == 2
     assert calls[0] == "Bearer tok-a"
     assert calls[1] == "Bearer tok-b"
+
+
+def _refusing_with_a_reset_already_past(*refusing):
+    """A gateway whose `refusing` accounts are out of quota until a time this
+    computer's clock has already passed, and the calls it made."""
+    past = str(int(real_time.time()) - 5)
+    calls = []
+
+    def transport(req):
+        calls.append(req.headers.get("Authorization").removeprefix("Bearer tok-"))
+        if calls[-1] in refusing:
+            return fake_response(429, {"anthropic-ratelimit-unified-5h-status": "rejected",
+                                        "anthropic-ratelimit-unified-5h-reset": past})
+        return fake_response(200)
+
+    return Gateway(transport=transport), calls
+
+
+def test_rotates_when_the_reset_of_the_refusing_account_is_already_past(pool_env):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+    gw, calls = _refusing_with_a_reset_already_past("a")
+    results = [gw.handle("POST", "/v1/messages", {}, b"{}") for _ in range(2)]
+    assert [(r.status, r.profile_id) for r in results] == [(200, "b"), (200, "b")]
+    assert calls == ["a", "b", "b"]
+
+
+def test_each_account_is_asked_once_when_all_refuse_with_a_past_reset(pool_env):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+    gw, calls = _refusing_with_a_reset_already_past("a", "b")
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert (result.status, result.error) == (503, "no_eligible_profile")
+    assert calls == ["a", "b"]
+
+
+def test_a_take_over_ends_when_that_account_refuses_with_a_past_reset(pool_env):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+    gw, calls = _refusing_with_a_reset_already_past("b")
+    assert gw.force_active("b") is True
+    results = [gw.handle("POST", "/v1/messages", {}, b"{}") for _ in range(2)]
+    assert [(r.status, r.profile_id) for r in results] == [(200, "a"), (200, "a")]
+    assert calls == ["b", "a", "a"]
 
 
 def test_sticky_after_success_prefers_same_profile_next_request(pool_env):
@@ -427,7 +726,7 @@ def test_transport_network_error_rotates_to_next_profile_instead_of_crashing(poo
     # It should cooldown that Profile and try the next eligible one, exactly
     # like a 503/529 ProviderUnavailable response would.
     save_pool(Pool(profiles=[
-        Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
 
@@ -449,12 +748,109 @@ def test_transport_network_error_rotates_to_next_profile_instead_of_crashing(poo
 
 
 def test_transport_network_error_on_every_profile_returns_503_not_unhandled_exception(pool_env):
-    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
     gw = Gateway(transport=lambda req: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert result.status == 503
     assert result.error == "upstream_unreachable"
     assert result.error_detail.startswith("[claude-unlimited]")
+
+
+@pytest.fixture
+def activity_lines(monkeypatch):
+    lines = []
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: lines.append((text, meta)))
+    return lines
+
+
+@pytest.mark.parametrize("error, cause", [
+    (TimeoutError("secret"), "timed out"),
+    (socket.gaierror(-2, "secret"), "host name not found"),
+    (ssl.SSLCertVerificationError("secret"), "certificate not trusted"),
+    (ssl.SSLError("secret"), "TLS error"),
+    (ConnectionRefusedError("secret"), "connection refused"),
+    (http.client.RemoteDisconnected("secret"), "connection dropped"),
+    (OSError("Tunnel connection failed: secret"), "network error"),
+])
+def test_activity_names_why_a_connection_failed(pool_env, activity_lines, monkeypatch, error, cause):
+    monkeypatch.setattr(gateway_module, "NETWORK_RETRY_DELAY_SECONDS", 0)
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
+
+    def transport(req):
+        raise error
+
+    gw = Gateway(transport=transport)
+    gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="a")
+    gw = Gateway(transport=transport)
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert [meta for text, meta in activity_lines if text == "A — could not reach upstream"] == [
+        f"{cause}; pinned profile, not rotating", f"{cause}, rotating to next eligible profile"]
+    # A Claude subscription keeps its place, with a line of its own.
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    Gateway(transport=transport).handle("POST", "/v1/messages", {}, b"{}")
+    text, meta = activity_lines[-1]
+    assert text == "A — could not reach Anthropic" and meta.startswith(f"{cause}; answer passed on")
+    assert "secret" not in str(activity_lines)   # an error's own text can hold a proxy password
+
+
+def test_an_error_body_cut_off_names_the_cause(pool_env, activity_lines):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True,
+                                     default_model="fallback")]))
+
+    def cut_off():
+        raise http.client.IncompleteRead(b"")
+        yield
+
+    gw = Gateway(transport=lambda req: UpstreamResponse(status=404, headers={}, body_chunks=cut_off(),
+                                                        connection=FakeConnection()))
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert ("A — could not reach upstream",
+            "connection dropped, rotating to next eligible profile") in activity_lines
+
+
+@pytest.mark.parametrize("fields", [
+    {"kind": "api", "base_url": "http://box..lan:8000"},
+    {"kind": "api", "base_url": "http://box.lan:80800"},
+    {"kind": "api", "base_url": "http://[::1:8000"},
+    {"kind": "gemini", "auth_mode": "api_key", "base_url": "https://box..lan/v1"},
+])
+def test_a_base_url_no_connection_can_be_opened_to_rotates(pool_env, monkeypatch, fields):
+    """Refused when it is saved, but the config file can hold one."""
+    logged = []
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: logged.append((text, meta)))
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="Local", priority=1, automatic=True, enabled=True, **fields),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+
+    def transport(req):
+        return fake_response(200) if "tok-b" in req.headers.get("Authorization", "") else upstream.send(req)
+
+    gw = Gateway(transport=transport)
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert (result.status, result.profile_id) == (200, "b")
+    assert gw.runtime_snapshot()["a"].state == ProfileState.COOLDOWN
+    text, why = logged[0]
+    assert text == "Local — could not reach upstream" and "Check it for a typing error" in why
+    pinned = gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="a")
+    assert (pinned.status, pinned.error) == (503, "upstream_unreachable")
+
+
+@pytest.mark.parametrize("space, status", [(" ", 200), ("\u00a0", 503)])   # urlsplit keeps a no-break space
+def test_a_leading_space_in_the_base_url_still_serves(pool_env, space, status):
+    save_pool(Pool(profiles=[Profile(id="a", name="Local", kind="api", automatic=True, enabled=True,
+                                     base_url=space + "http://box.lan:8000")]))
+    gw = Gateway(transport=lambda req: fake_response(200))
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").status == status
+
+
+def test_a_leftover_base_url_does_not_stop_a_subscription(pool_env):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True,
+                                     base_url="http://box..lan:8000")]))
+    gw = Gateway(transport=lambda req: fake_response(200))
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").status == 200
 
 
 def test_oversized_body_fails_fast_instead_of_looping_every_profile(pool_env):
@@ -576,6 +972,26 @@ def test_reauthenticating_a_profile_clears_stuck_auth_invalid_state(pool_env):
     assert gw.take_usage_recheck_requests() == {"a"}
     assert gw.usage_recheck_wakeup.is_set()
     assert transport.calls == 2  # the refreshed credential got tried
+
+
+@pytest.mark.parametrize(("conflict_strategy", "status"), [("use_imported", 200), ("keep_existing", 503)])
+def test_an_import_that_replaces_the_login_clears_stuck_auth_invalid_state(pool_env, monkeypatch, conflict_strategy, status):
+    from claude_unlimited import export_import
+
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", account_uuid="u1", automatic=True, enabled=True)]))
+    store = FakeSecretStore({"a": "tok-dead-long"})
+    store.set_token = store.tokens.__setitem__
+    monkeypatch.setattr(gateway_module, "secret_store", store)
+    monkeypatch.setattr(export_import, "secret_store", store)
+    gw = Gateway(transport=lambda req: fake_response(
+        200 if req.headers.get("Authorization") == "Bearer tok-fresh-long" else 401))
+    assert [gw.handle("POST", "/v1/messages", {}, b"{}").status for _ in range(2)] == [401, 503]
+
+    row = {"name": "A", "kind": "oauth", "account_uuid": "u1", "credential": "tok-fresh-long"}
+    export_import.apply_import(export_import.ParsedBundle(profiles=[row], settings=None, activity=None),
+                               import_profiles=True, import_settings=False, conflict_strategy=conflict_strategy)
+
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").status == status
 
 
 def test_auth_invalid_oauth_profile_self_recovers_via_refresh_token_on_sync(pool_env, monkeypatch):
@@ -918,9 +1334,7 @@ def test_a_leaked_in_flight_slot_self_heals_and_stops_pinning_used_now(pool_env,
     monkeypatch.setattr(gateway_module.time, "monotonic", lambda: fake_now[0])
     gw = Gateway(transport=lambda req: fake_response(200))
 
-    with gw._lock:
-        gw._in_flight.add("a")
-        gw._in_flight_since["a"] = fake_now[0]  # a request starts and never drains
+    gw._mark_profile_in_use("a")              # a request starts and never drains
 
     assert "a" in gw.in_flight_ids()          # while fresh, correctly "Used now"
     assert gw.seconds_since_last_activity() == 0.0
@@ -946,6 +1360,47 @@ def test_waiting_for_an_answer_that_is_not_streamed_keeps_the_pool_busy(pool_env
     gw = Gateway(transport=transport)
     assert gw.handle("POST", "/v1/messages", {}, b'{"stream": false}').status == 200
     assert seen == [({"a"}, False)]
+
+
+def _two_open_answers(monkeypatch, transport=None):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    fake_now = [1000.0]
+    monkeypatch.setattr(gateway_module.time, "monotonic", lambda: fake_now[0])
+    gw = Gateway(transport=transport or (lambda req: fake_response(200)))
+    return gw, fake_now, [gw.handle("POST", "/v1/messages", {}, b"{}").body_chunks for _ in range(2)]
+
+
+def test_an_account_is_in_use_until_its_last_open_answer_ends(pool_env, monkeypatch):
+    gw, fake_now, (first, second) = _two_open_answers(monkeypatch)
+    assert b"".join(first) == b"ok"
+    fake_now[0] += 100
+    assert gw.serving_now_ids() == {"a"} and not gw.is_idle(60)
+    assert b"".join(second) == b"ok"
+    assert gw.serving_now_ids() == set()
+
+
+def test_a_stream_is_in_use_for_as_long_as_it_sends(pool_env, monkeypatch):
+    def endless(req):
+        return UpstreamResponse(status=200, headers={}, body_chunks=iter(lambda: b"x", None),
+                                connection=FakeConnection())
+    gw, fake_now, (stream, other) = _two_open_answers(monkeypatch, endless)
+    other.close()
+    for _ in range(5):
+        fake_now[0] += Gateway._IN_FLIGHT_MAX_SECONDS - 1
+        assert gw.serving_now_ids() == {"a"} and not gw.is_idle(60)
+        next(stream)
+
+
+@pytest.mark.parametrize("close", [True, False])
+def test_an_answer_nobody_reads_does_not_stay_in_use(pool_env, monkeypatch, close):
+    # The client left before the first chunk: closed, or only dropped.
+    gw, _, answers = _two_open_answers(monkeypatch)
+    while answers:
+        answer = answers.pop()
+        if close:
+            answer.close()
+        del answer
+    assert gw.serving_now_ids() == set()
 
 
 def test_force_active_clears_the_previous_profiles_used_now(pool_env):
@@ -977,7 +1432,7 @@ def test_force_active_keeps_used_now_when_a_request_is_genuinely_in_flight(pool_
     ]))
     gw = Gateway(transport=lambda req: fake_response(200))
     gw._current_profile_id = "a"
-    gw._in_flight.add("a")  # a real request is being served on "a" right now
+    gw._mark_profile_in_use("a")  # a real request is being served on "a" right now
 
     assert gw.force_active("b") is True
     assert "a" in gw.in_flight_ids()  # still genuinely in use, stays lit
@@ -1509,7 +1964,7 @@ def test_is_idle_reflects_real_usage():
     gw._last_active["a"] = real_time.monotonic()
     assert gw.is_idle(600) is False         # just used
     assert gw.seconds_since_last_activity() < 5
-    gw._in_flight.add("a")
+    gw._mark_profile_in_use("a")
     assert gw.seconds_since_last_activity() == 0.0
 
 
@@ -1548,6 +2003,24 @@ def test_a_keychain_failure_cools_the_profile_down_instead_of_exhausting_it(pool
     # The property that matters: a deadline exists, so it comes back by itself.
     assert runtime.cooldown_until is not None
     assert runtime.state != ProfileState.EXHAUSTED
+
+
+@pytest.mark.parametrize("pinned", [None, "a"])
+def test_a_credential_that_cannot_be_read_is_not_called_a_network_error(pool_env, activity_lines, monkeypatch, pinned):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+
+    class Locked:
+        def get_token(self, profile_id):
+            raise RuntimeError("secret path")
+
+    monkeypatch.setattr(gateway_module, "secret_store", Locked())
+    result = Gateway(transport=lambda req: pytest.fail("sent without a credential")).handle(
+        "POST", "/v1/messages", {}, b"{}", forced_profile_id=pinned)
+    assert (result.status, result.error) == (503, "credential_unreadable")
+    assert "stored credential" in result.error_detail
+    assert activity_lines[0] == ("A — could not read its stored credential",
+                                 "pinned profile, not rotating" if pinned else "rotating to next eligible profile")
+    assert "secret path" not in str(activity_lines) + result.error_detail
 
 
 # --- a codex account must be able to self-heal, exactly like an oauth one ---
@@ -1634,7 +2107,7 @@ def test_a_malformed_upstream_response_rotates_instead_of_crashing(pool_env):
     import http.client
 
     save_pool(Pool(profiles=[
-        Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True),
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
 
@@ -1666,7 +2139,7 @@ def test_an_unexpected_transport_error_does_not_leak_the_in_flight_slot(pool_env
     with pytest.raises(RuntimeError):
         gw.handle("POST", "/v1/messages", {}, b"{}")
 
-    assert gw._in_flight == set()
+    assert gw.serving_now_ids() == set()
 
 
 def test_the_sync_loop_does_not_read_the_keychain_on_every_poll(pool_env, monkeypatch):
@@ -1878,6 +2351,23 @@ def test_a_test_can_never_write_the_users_real_config(monkeypatch):
         config.save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth")]))
 
 
+def test_the_paths_a_late_thread_sees_are_not_the_users():
+    """What stands in config when monkeypatch is undone, asked in a process of
+    its own that starts with a home directory like the user's."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = "import conftest, claude_unlimited.config as config; print(conftest.SUITE_HOME, config.CONFIG_FILE, sep='\\n')"
+    here = Path(__file__).parent
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=True,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join((str(here), str(here.parent)))})
+    home, config_file = run.stdout.splitlines()
+    assert home != os.environ["HOME"]
+    assert Path(config_file) == Path(home) / ".claude-unlimited" / "config.json"
+
+
 # ---- "everything is out of capacity" is said once, and says what it means --
 
 def _exhausted_pool_gateway(monkeypatch, percent=99.0):
@@ -1930,10 +2420,66 @@ def test_an_exhausted_pool_says_so_specifically_and_when_it_comes_back(pool_env)
 def test_a_pool_that_is_merely_unreachable_is_not_reported_as_exhausted(pool_env):
     """A cooldown from a refused connection is not a quota problem, and must
     not tell the user they are out of capacity."""
-    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
     gw = Gateway(transport=lambda req: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert result.error == "upstream_unreachable" and "out of capacity" not in result.error_detail
+
+
+def test_a_refusal_says_why_each_account_is_out_and_which_is_back_first(pool_env, activity_lines, slept):
+    save_pool(Pool(profiles=[
+        Profile(id="1", name="Login", kind="oauth", automatic=True, enabled=True),
+        Profile(id="2", name="Cooling", kind="oauth", automatic=True, enabled=True),
+        Profile(id="3", name="Week", kind="codex", automatic=True, enabled=True),
+        Profile(id="4", name="Off", kind="oauth", automatic=True, enabled=False),
+        Profile(id="5", name="Manual", kind="oauth", automatic=False, enabled=True),
+    ]))
+    gw = Gateway(transport=lambda req: pytest.fail("nothing can serve"))
+    gw.runtime_snapshot()
+    gw._current_profile_id = "1"
+    now = datetime.now(timezone.utc)
+    gw._observe("1", AuthInvalid(), now)
+    gw._observe("2", ShortRateLimit(retry_after_seconds=1800), now)
+    # The five hours are back sooner, but the week is what is spent.
+    gw._observe("3", UsageSnapshot(percent=30, resets_at=now + timedelta(minutes=1), confidence="measured",
+                                   percent_7d=100, resets_at_7d=now + timedelta(days=2)), now)
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+
+    why = ("Login: needs re-authentication; Cooling: cooling down after a rate limit; Week: out of quota; "
+           "Off: switched off; Manual: manual only. Cooling is back first, at ")
+    assert (result.status, result.error) == (503, "no_eligible_profile")
+    assert result.error_detail.startswith(f"[claude-unlimited] No eligible Profile is available right now. {why}")
+    assert f"{now.astimezone() + timedelta(minutes=30):%H:%M}." in result.error_detail
+    assert 1700 < int(result.headers["retry-after"]) <= 1800
+    [meta] = [meta for text, meta in activity_lines if "requests rejected" in text]
+    assert meta.startswith(why) and "last active was Login, client=" in meta
+
+
+def test_a_refusal_with_nothing_to_wait_for_has_no_retry_after(pool_env, activity_lines):
+    save_pool(Pool(profiles=[Profile(id="1", name="Off", kind="oauth", enabled=False)]))
+    result = Gateway(transport=lambda req: pytest.fail("nothing can serve")).handle("POST", "/v1/messages", {}, b"{}")
+    assert result.error_detail.endswith("right now. Off: switched off.") and result.headers == {}
+    assert "last active" not in activity_lines[-1][1]
+
+
+def test_a_request_that_failed_everywhere_says_why(pool_env, activity_lines, monkeypatch):
+    monkeypatch.setattr(gateway_module, "secret_store", FakeSecretStore({str(i): "tok" for i in range(4)}))
+    save_pool(Pool(profiles=[Profile(id=str(i), name=f"P{i}", kind="oauth", automatic=True, enabled=True)
+                             for i in range(4)]))
+    spent = {"anthropic-ratelimit-unified-5h-status": "rejected",
+             "anthropic-ratelimit-unified-5h-reset": str(int(real_time.time()) + 600)}
+    result = Gateway(transport=lambda req: fake_response(429, spent)).handle("POST", "/v1/messages", {}, b"{}")
+    assert result.error == "rotation_attempts_exhausted"
+    assert 0 < int(result.headers["retry-after"]) <= 600
+    assert all(f"P{i}: out of quota" in result.error_detail for i in range(4))
+    assert "P3: " in activity_lines[-1][1]
+
+
+def test_a_pinned_account_that_cannot_serve_is_named_in_activity(pool_env, activity_lines):
+    save_pool(Pool(profiles=[Profile(id="0a1b", name="Work", kind="oauth", enabled=False)]))
+    Gateway(transport=lambda req: pytest.fail("nothing can serve")).handle(
+        "POST", "/v1/messages", {}, b"{}", forced_profile_id="0a1b")
+    assert activity_lines[-1][1].startswith("Work: ")
 
 
 def test_capacity_coming_back_is_recorded_and_re_arms_the_announcement(monkeypatch, pool_env):
@@ -2251,6 +2797,69 @@ def test_a_rejected_model_is_only_looked_up_once(pool_env):
     assert sent[2:] == ["local-model-1"]                    # no wasted round trip
 
 
+@pytest.mark.parametrize("status", [403, 404])
+def test_a_server_that_cannot_count_tokens_keeps_the_model_that_was_asked_for(pool_env, status):
+    """It refuses /count_tokens for every model. That says nothing about the
+    model, and every later turn was answered by the default model instead."""
+    save_pool(Pool(profiles=[Profile(id="a", name="Gateway", kind="api", priority=1, automatic=True,
+                                     enabled=True, base_url="https://gw.example",
+                                     default_model="small-model")]))
+    turns = []
+
+    def transport(req):
+        if req.url.endswith("/count_tokens"):
+            return fake_response(status, body=b'{"error":"not found"}')
+        turns.append(json.loads(req.body)["model"])
+        return fake_response(200)
+
+    gw = Gateway(transport=transport)
+    body = json.dumps({"model": "big-model", "max_tokens": 1,
+                       "messages": [{"role": "user", "content": "hi"}]}).encode()
+    assert gw.handle("POST", "/v1/messages/count_tokens", {}, body).status == status
+    assert gw.handle("POST", "/v1/messages", {}, body).status == 200
+    assert turns == ["big-model"]
+
+
+def _models_asked_for_when_the_first_turn_is_refused(status, error):
+    """Two turns for big-model on an endpoint that refuses it once."""
+    save_pool(Pool(profiles=[Profile(id="a", name="Gateway", kind="api", priority=1, automatic=True,
+                                     enabled=True, base_url="https://gw.example",
+                                     default_model="small-model")]))
+    asked = []
+
+    def transport(req):
+        asked.append(json.loads(req.body)["model"])
+        return fake_response(status, body=error) if len(asked) == 1 else fake_response(200)
+
+    gw = Gateway(transport=transport)
+    body = json.dumps({"model": "big-model", "max_tokens": 1,
+                       "messages": [{"role": "user", "content": "hi"}]}).encode()
+    assert [gw.handle("POST", "/v1/messages", {}, body).status for _ in range(2)] == [200, 200]
+    return asked
+
+
+@pytest.mark.parametrize("error", [
+    b'{"error":{"message":"Your chosen model requires moderation and your input was flagged"}}',
+    b'{"error":{"message":"Budget limit exceeded (weekly limit). $52.00 of $50.00 used."}}',
+    b'{"error":{"message":"Access from your country is not allowed"}}',
+    b"<html><head><title>403 Forbidden</title></head></html>",
+])
+def test_a_403_for_one_request_does_not_give_the_model_up(pool_env, error):
+    """The default model answers that one; the next turn asks for the model
+    the client picked again."""
+    assert _models_asked_for_when_the_first_turn_is_refused(403, error) == ["big-model", "small-model", "big-model"]
+
+
+@pytest.mark.parametrize("status, error", [
+    (403, b'{"error":{"message":"Model Not Available in your region."}}'),
+    (403, b'{"error":{"message":"key not allowed to access model. This key can only access models=[small-model]"}}'),
+    (403, b'{"error":{"message":"Your project does not have access to model `big-model`"}}'),
+    (404, b""),
+])
+def test_a_refusal_of_the_model_itself_is_remembered(pool_env, status, error):
+    assert _models_asked_for_when_the_first_turn_is_refused(status, error) == ["big-model", "small-model", "small-model"]
+
+
 def test_a_multi_model_endpoint_is_not_second_guessed(pool_env):
     """Only a model this endpoint actually refused is rewritten. A gateway
     that serves several models keeps getting exactly what was asked for."""
@@ -2307,6 +2916,28 @@ def test_the_default_model_is_only_the_fallback_for_a_refused_forced_model(pool_
     assert sent == ["qwen3-coder", "qwen-fallback"]
     assert gw.handle("POST", "/v1/messages", {}, _msg()).status == 200
     assert sent[2:] == ["qwen-fallback"]   # the refusal is remembered: no repeat 404
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_the_next_account_gets_the_request_as_the_client_sent_it(pool_env, fallback):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True,
+                base_url="https://a.example.com", force_model="forced", default_model="default"),
+        Profile(id="b", name="B", kind="api", priority=2, automatic=True, enabled=True),
+    ]))
+    asked = {"model": "claude-opus-4-8", "messages": [],
+             "system": [{"type": "text", "text": gateway_module._BILLING_HEADER_PREFIX + " x"}]}
+    sent, answers = [], [404, 200, 402, 200] if fallback else [402, 200]
+
+    def transport(req):
+        sent.append(json.loads(req.body))
+        return fake_response(answers[len(sent) - 1])
+    gw = Gateway(transport=transport)
+    if fallback:   # the endpoint refused the forced model before: its default goes out at once
+        assert gw.handle("POST", "/v1/messages", {}, json.dumps(asked).encode()).profile_id == "a"
+    assert gw.handle("POST", "/v1/messages", {}, json.dumps(asked).encode()).profile_id == "b"
+    assert [s["model"] for s in sent] == (["forced", "default", "default"] if fallback else ["forced"]) + [asked["model"]]
+    assert sent[-1] == asked and sent[0]["system"] == []
 
 
 def test_prompt_too_long_is_not_mistaken_for_a_refused_model(pool_env):
@@ -2421,6 +3052,25 @@ def test_gateway_sends_the_stripped_body_to_a_non_anthropic_api_profile(pool_env
     gw = Gateway(transport=lambda req: (sent.append(json.loads(req.body)), fake_response(200))[1])
     assert gw.handle("POST", "/v1/messages", {}, _billing_body()).status == 200
     assert sent[0]["system"] == [{"type": "text", "text": "You are Claude Code."}]
+
+
+def test_the_ids_left_out_for_another_provider_still_reach_the_subscription_that_takes_over(pool_env):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", priority=1, automatic=True, enabled=True, base_url="http://127.0.0.1:5566"),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True, account_uuid="acct-b")]))
+    sent = []
+
+    def transport(req):
+        sent.append(json.loads(json.loads(req.body)["metadata"]["user_id"]))
+        if "127.0.0.1" in req.url:
+            raise ConnectionRefusedError("refused")
+        return fake_response(200)
+
+    user_id = json.dumps({"device_id": "dev", "account_uuid": "mine", "session_id": "ses"})
+    body = json.dumps({"model": "m", "metadata": {"user_id": user_id}, "messages": [{"role": "user", "content": "hi"}]}).encode()
+    assert Gateway(transport=transport).handle("POST", "/v1/messages", {}, body).status == 200
+    assert sent[0] == {"session_id": "ses"}
+    assert sent[-1] == {"device_id": "dev", "account_uuid": "acct-b", "session_id": "ses"}
 
 
 def test_a_large_error_body_is_forwarded_whole_past_the_peek_cap():

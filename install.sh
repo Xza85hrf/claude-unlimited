@@ -141,13 +141,14 @@ if [ "$(uname -s)" = "Darwin" ]; then
   "$CLI" hud install || echo "The HUD could not be installed right now — try later with: cu hud install"
 fi
 
+# --noproxy: with http_proxy set, curl would ask the proxy for this computer.
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-  curl -fsS --max-time 1 "${URL}health" >/dev/null 2>&1 && break
+  curl -fsS --noproxy '*' --max-time 1 "${URL}health" >/dev/null 2>&1 && break
   sleep 0.5
 done
 
 echo
-if curl -fsS --max-time 2 "${URL}health" >/dev/null 2>&1; then
+if curl -fsS --noproxy '*' --max-time 2 "${URL}health" >/dev/null 2>&1; then
   echo "Dashboard: $URL"
   case "$(uname -s)" in
     Darwin) open "$URL" >/dev/null 2>&1 || true ;;

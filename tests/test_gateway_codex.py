@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 
 import pytest
 
@@ -227,42 +228,89 @@ def test_oauth_profile_models_listing_is_relayed_upstream_not_answered_locally(p
     assert seen["path"].endswith("/v1/models"), seen
 
 
-def test_auth_invalid_codex_profile_rotates_to_next_eligible_profile(pool_env, monkeypatch):
-    from claude_unlimited.upstream import UpstreamResponse
-
+@pytest.mark.parametrize("kind, auth_mode", [
+    ("codex", "chatgpt_subscription"), ("grok", "grok_subscription"), ("gemini", "api_key"),
+])
+@pytest.mark.parametrize("status", [401, 429, 500, 502, 503, 504, 529])
+def test_bridge_refusal_moves_the_same_request_to_the_next_profile(pool_env, monkeypatch, kind, auth_mode, status):
     save_pool(Pool(profiles=[
-        _codex_profile(priority=1),
+        _codex_profile(kind=kind, auth_mode=auth_mode, priority=1),
         Profile(id="a", name="A", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
+    calls = []
 
     def fake_run(profile, credential, body, timeout=120, parity=None, context=None):
-        return OpenAIBridgeResult(status=401, headers={}, body_chunks=iter([b'{"error":"bad token"}']))
+        calls.append(profile.id)
+        return OpenAIBridgeResult(status=status, headers={}, body_chunks=iter([b'{"error":"refused"}']))
 
     monkeypatch.setattr(gateway_module.openai_bridge, "run", fake_run)
 
-    class FakeConnection:
-        def close(self):
-            pass
-
     def transport(req):
-        return UpstreamResponse(status=200, headers={"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                                       "anthropic-ratelimit-unified-5h-reset": "1787191800"},
-                                 body_chunks=iter([b"ok"]), connection=FakeConnection())
+        calls.append("a")
+        return _UpstreamResponse(status=200, headers={}, body_chunks=iter([b"ok"]), connection=_Conn())
 
     gw = Gateway(transport=transport)
-    # A 401 is forwarded to the client unchanged on the request that discovers
-    # it, matching the Anthropic-side behavior: no rotation within the same
-    # request.
-    first = gw.handle("POST", "/v1/messages", {}, b"{}")
-    assert first.status == 401
-    assert first.profile_id == "c"
-    assert gw.runtime_snapshot()["c"].state == gateway_module.ProfileState.AUTH_INVALID
+    for _ in range(2):
+        result = gw.handle("POST", "/v1/messages", {}, b"{}")
+        assert (result.status, result.profile_id) == (200, "a")
+        assert b"".join(result.body_chunks) == b"ok"
+    assert calls == ["c", "a", "a"]
+    expected = ProfileState.AUTH_INVALID if status == 401 else ProfileState.COOLDOWN
+    assert gw.runtime_snapshot()["c"].state == expected
+    assert not gw.serving_now_ids()
 
-    # The next request excludes the now-AUTH_INVALID codex profile and rotates
-    # to "a".
-    second = gw.handle("POST", "/v1/messages", {}, b"{}")
-    assert second.status == 200
-    assert second.profile_id == "a"
+
+def test_a_dead_gemini_key_moves_the_request_although_google_says_400(pool_env, monkeypatch):
+    save_pool(Pool(profiles=[_codex_profile(kind="gemini", auth_mode="api_key", priority=1), _oauth(priority=2)]))
+    text = "API key expired"
+    monkeypatch.setattr(gateway_module.openai_bridge, "run", lambda *a, **k: OpenAIBridgeResult(
+        status=400, headers={}, body_chunks=iter([text.encode()]), error_text=text))
+    gw = Gateway(transport=lambda req: _UpstreamResponse(
+        status=200, headers={}, body_chunks=iter([b"ok"]), connection=_Conn()))
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert (result.status, result.profile_id) == (200, "a")
+    assert gw.runtime_snapshot()["c"].state == ProfileState.AUTH_INVALID
+
+
+@pytest.mark.parametrize("pin", [None, "c"])
+def test_a_codex_502_is_relayed_and_cools_alone_or_pinned(pool_env, monkeypatch, pin):
+    save_pool(Pool(profiles=[_codex_profile(), *([_oauth(priority=2)] if pin else [])]))
+    monkeypatch.setattr(gateway_module.openai_bridge, "run", lambda *a, **k: OpenAIBridgeResult(
+        status=502, headers={}, body_chunks=iter([b"bad gateway"])))
+    gw = Gateway(transport=lambda req: pytest.fail("the request must stay on its account"))
+    result = gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id=pin)
+    assert (result.status, result.profile_id) == (502, "c")
+    assert gw.runtime_snapshot()["c"].state == ProfileState.COOLDOWN
+
+
+def test_api_server_error_is_relayed_when_the_alternative_cannot_hold_the_request(pool_env, monkeypatch):
+    save_pool(Pool(profiles=[_oauth(kind="api", priority=1), _codex_profile(priority=2)]))
+    served = _codex_recorder(monkeypatch)
+    body = _big_body()
+    assert gateway_module._request_guard(body, None, load_pool()).fit.over_capacity == {"c"}
+    gw = Gateway(transport=lambda req: _UpstreamResponse(
+        status=502, headers={}, body_chunks=iter([b"refused"]), connection=_Conn()))
+
+    result = _drain(gw.handle("POST", "/v1/messages", {}, body))
+    assert (result.status, result.profile_id) == (502, "a")
+    assert gw.runtime_snapshot()["a"].state == ProfileState.ELIGIBLE
+    assert served == []
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_codex_cooldown_runs_from_the_failure_not_from_the_request(pool_env, monkeypatch, gateway_clock, answers):
+    save_pool(Pool(profiles=[_codex_profile()]))
+
+    def fake_run(*args, **kwargs):
+        gateway_clock.now += timedelta(seconds=300)
+        if not answers:
+            raise gateway_module.openai_bridge.OpenAIBridgeError("timed out")
+        return OpenAIBridgeResult(status=503, headers={}, body_chunks=iter([b"busy"]))
+
+    monkeypatch.setattr(gateway_module.openai_bridge, "run", fake_run)
+    gw = Gateway()
+    gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="c")
+    assert gw._runtime["c"].cooldown_until > gateway_clock.now
 
 
 def test_openai_bridge_connection_failure_rotates_to_next_profile(pool_env, monkeypatch):
@@ -597,6 +645,19 @@ def test_a_429_quota_with_credits_does_not_exhaust_the_profile(pool_env, monkeyp
     rt = gw.runtime_snapshot()["c"]
     assert rt.credits_has is True
     assert rt.state == gateway_module.ProfileState.ELIGIBLE
+
+
+def test_a_429_with_credits_left_moves_the_request_to_another_account(pool_env, monkeypatch):
+    save_pool(Pool(profiles=[_codex_profile(),
+                             Profile(id="a", name="A", kind="oauth", priority=2, automatic=True, enabled=True)],
+                   settings=Settings(codex_spend_credits=True)))
+    monkeypatch.setattr(gateway_module.openai_bridge, "run", _bridge_returning(429, _SPENT_HEADERS))
+
+    gw = Gateway(transport=_anthropic_ok)
+    for _ in range(2):
+        result = gw.handle("POST", "/v1/messages", {}, b"{}")
+        assert (result.status, result.profile_id) == (200, "a")
+    assert gw.runtime_snapshot()["c"].state == ProfileState.ELIGIBLE
 
 
 def test_a_429_quota_without_credits_still_exhausts_the_profile(pool_env, monkeypatch):
@@ -1277,6 +1338,14 @@ def test_an_unparsable_oversized_body_is_still_sized_and_kept_off_codex(pool_env
     body = b"{" + b"x" * (_gw.CERTAINLY_FITS_BYTES + 10_000)
     assert _drain(gw.handle("POST", "/v1/messages", {}, body)).profile_id == "a"
     assert served == []
+
+
+def test_count_tokens_charges_an_image_its_tiles_not_its_base64(pool_env):
+    """1.4 MB of base64 came back as 350,000 tokens, more than the window."""
+    save_pool(Pool(profiles=[_codex_profile(priority=1)]))
+    result = Gateway().handle("POST", "/v1/messages/count_tokens", {}, _image_body())
+    counted = _json.loads(b"".join(result.body_chunks))["input_tokens"]
+    assert _gw.IMAGE_TOKENS < counted < _gw.IMAGE_TOKENS + 100
 
 
 def test_count_tokens_is_never_refused_by_the_guard(pool_env, monkeypatch):

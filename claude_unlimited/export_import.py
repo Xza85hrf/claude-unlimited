@@ -85,6 +85,7 @@ class ExportedProfile:
     # The model server's limits (api kind). Defaulted so older bundles import.
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
+    health_url: Optional[str] = None
     max_concurrency: Optional[int] = None
     background_max_concurrency: Optional[int] = None
 
@@ -108,7 +109,7 @@ def build_export_bundle(
             try:
                 cred = secret_store.get_token(p.id)
             except Exception as exc:
-                raise ExportImportError(f"Could not read credential for {p.name!r} from Keychain: {exc}") from exc
+                raise ExportImportError(f"Could not read credential for {p.name!r} from the OS keystore: {exc}") from exc
             # A refreshed login the keystore would not take beats the spent one
             # it still holds. Both encodings name the refresh token alike.
             cred = unsaved_credentials.newer_than(
@@ -124,7 +125,7 @@ def build_export_bundle(
                 forced_for_subagents=p.forced_for_subagents,
                 leave_on_fable_limit=p.leave_on_fable_limit,
                 token_expires_at=p.token_expires_at,
-                context_window=p.context_window, max_output_tokens=p.max_output_tokens,
+                context_window=p.context_window, max_output_tokens=p.max_output_tokens, health_url=p.health_url,
                 max_concurrency=p.max_concurrency, background_max_concurrency=p.background_max_concurrency,
             )))
         payload["profiles"] = exported
@@ -227,6 +228,40 @@ def _with_checked_credential(item: dict) -> dict:
     return {**item, "credential": credential}
 
 
+def _is_same_key_account(p: Profile, item: dict) -> bool:
+    """An API key account has no account id, so it is the same one when server
+    and stored key are the same."""
+    if (p.kind, p.auth_mode, p.base_url) != (
+            item.get("kind"), item.get("auth_mode", "api_key"), item.get("base_url")):
+        return False
+    try:
+        return secret_store.get_token(p.id) == item["credential"]
+    except Exception:  # noqa: BLE001 - unreadable means uncorroborated, so a new row
+        return False
+
+
+def _match_by_key(rows: list, profiles: list) -> dict:
+    """The Profile each row without an account id stands for, by the row's
+    place in the bundle. Accounts can share server and key (one for each model
+    of a server), so a Profile stands for one row only, and goes to the row
+    with its name and models before any other. After that the name or the models
+    have to be the same."""
+    found, free = {}, list(profiles)
+    for same_name, same_models in ((True, True), (True, False), (False, True)):
+        for n, item in enumerate(rows):
+            if n in found or item.get("account_uuid"):
+                continue
+            models = tuple(item.get(k) for k in ("default_model", "force_model", "codex_model"))
+            match = next((p for p in free
+                          if (p.name == item["name"] or not same_name)
+                          and ((p.default_model, p.force_model, p.codex_model) == models or not same_models)
+                          and _is_same_key_account(p, item)), None)
+            if match is not None:
+                found[n] = match
+                free.remove(match)
+    return found
+
+
 def apply_import(
     parsed: ParsedBundle,
     *,
@@ -271,7 +306,8 @@ def apply_import(
             # Scoped by kind and auth_mode: a Claude login and a ChatGPT one
             # (or a ChatGPT key) can store the same id without being one account.
             by_account = {(p.kind, p.auth_mode, p.account_uuid): p for p in pool.profiles if p.account_uuid}
-            for item in incoming_profiles:
+            by_key = _match_by_key(incoming_profiles, pool.profiles)
+            for n, item in enumerate(incoming_profiles):
                 # A bundle is a file from somewhere else, so it gets the same
                 # auth_mode rule a create or a PATCH gets: a Grok Profile can
                 # only be grok_subscription. Raising rather than dropping the
@@ -293,7 +329,7 @@ def apply_import(
                         item = {**item, "account_uuid": openai_credential.subscription_key(
                             cred.account_id, cred.id_token)}
                 key = (item.get("kind"), item.get("auth_mode", "api_key"), item.get("account_uuid"))
-                existing = by_account.get(key) if item.get("account_uuid") else None
+                existing = by_account.get(key) if item.get("account_uuid") else by_key.get(n)
                 if existing is None and cred is not None and cred.account_id \
                         and item.get("account_uuid") != cred.account_id:
                     # The local row may predate the user-scoped key and still
@@ -323,8 +359,11 @@ def apply_import(
                         leave_on_fable_limit=item.get("leave_on_fable_limit") is True,
                         token_expires_at=item.get("token_expires_at") if isinstance(item.get("token_expires_at"), int) else None,
                         context_window=item.get("context_window"), max_output_tokens=item.get("max_output_tokens"),
+                        health_url=item.get("health_url"),
                         max_concurrency=item.get("max_concurrency"), background_max_concurrency=item.get("background_max_concurrency"),
                         account_uuid=item.get("account_uuid") or existing.account_uuid,
+                        # The mark by which a running daemon sees the new login.
+                        credential_updated_at=datetime.now(timezone.utc).isoformat(),
                     )
                     pool.profiles = [updated if p.id == existing.id else p for p in pool.profiles]
                     result["profiles_updated"] += 1
@@ -346,6 +385,7 @@ def apply_import(
                     leave_on_fable_limit=item.get("leave_on_fable_limit") is True,
                         token_expires_at=item.get("token_expires_at") if isinstance(item.get("token_expires_at"), int) else None,
                     context_window=item.get("context_window"), max_output_tokens=item.get("max_output_tokens"),
+                    health_url=item.get("health_url"),
                     max_concurrency=item.get("max_concurrency"), background_max_concurrency=item.get("background_max_concurrency"),
                 )
                 credentials[new_profile.id] = item
@@ -354,7 +394,7 @@ def apply_import(
             # A bundle can bring a forced-subagent Profile into a pool that
             # already has one; the holder already routing (earlier in the
             # list) keeps it, rather than save_pool() rejecting the import. It
-            # can also bring server limits no save would take; those are unset.
+            # can also bring server limits or a health_url no save would take; those are unset.
             pool.profiles = normalize_server_limits(normalize_forced_subagents(pool.profiles))
             for profile_id, item in credentials.items():
                 _save_credential(profile_id, item)

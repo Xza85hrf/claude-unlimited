@@ -69,7 +69,7 @@ class UsageCapture:
     # ---- SSE (streaming) ----
 
     def _feed_sse(self, chunk: bytes) -> None:
-        self._sse_buffer += chunk
+        self._sse_buffer = (self._sse_buffer + chunk).replace(b"\r\n", b"\n")
         while b"\n\n" in self._sse_buffer:
             event_block, self._sse_buffer = self._sse_buffer.split(b"\n\n", 1)
             self._parse_sse_event(event_block)

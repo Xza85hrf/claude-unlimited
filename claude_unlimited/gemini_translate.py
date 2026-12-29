@@ -10,7 +10,7 @@ from typing import Callable, Iterator, Optional
 
 from . import codex_state
 from .openai_models import OpenAIModelTarget
-from .openai_translate import TranslatedUsage, described, forced_tool, server_tool_type
+from .openai_translate import TranslatedUsage, attach_media, described, document_text, forced_tool, server_tool_type
 
 # Documented Gemini 3+ bypass sentinel for functionCall parts whose original
 # thoughtSignature is unavailable (e.g., continuing a tool loop after rotating
@@ -181,6 +181,12 @@ def _sanitize_schema(schema) -> Optional[dict]:
         else:
             out[key] = value
 
+    # Google knows no `const`, and lists `enum` for strings only
+    # (https://ai.google.dev/api/generate-content, Schema).
+    const = schema.get("const")
+    if isinstance(const, str) and const and out.get("type", "string") == "string":
+        out.update(type="string", enum=[const])
+
     if "required" in out and "properties" in out:
         valid_req = [r for r in out["required"] if r in out["properties"]]
         if valid_req:
@@ -191,7 +197,27 @@ def _sanitize_schema(schema) -> Optional[dict]:
     return out
 
 
-def _tool_result_content(block: dict) -> str:
+def _media_parts(block: dict) -> list[dict]:
+    """An image or document block as Gemini parts."""
+    source = block.get("source") or {}
+    text = document_text(block) if block["type"] == "document" else None
+    if text is not None:
+        return [{"text": text}] if text else []
+    if source.get("type") == "base64" and source.get("data"):
+        default = "image/png" if block["type"] == "image" else "application/pdf"
+        return [{"inlineData": {"mimeType": source.get("media_type", default), "data": source["data"]}}]
+    if source.get("type") == "content" and isinstance(source.get("content"), list):
+        parts: list[dict] = []
+        for inner in source["content"]:
+            if isinstance(inner, dict) and inner.get("type") == "image":
+                parts.extend(_media_parts(inner))
+            elif isinstance(inner, dict) and inner.get("text"):
+                parts.append({"text": inner["text"]})
+        return parts
+    return [{"text": f"[{block['type']} omitted — unrecognized source shape]"}]
+
+
+def _tool_result_content(block: dict, attached: list[dict]) -> str:
     content = block.get("content")
     if isinstance(content, str):
         return content
@@ -200,6 +226,8 @@ def _tool_result_content(block: dict) -> str:
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text":
                 chunks.append(str(item.get("text", "")))
+            elif isinstance(item, dict) and item.get("type") in ("image", "document"):
+                chunks.append(attach_media(item, attached))
             elif isinstance(item, str):
                 chunks.append(item)
             else:
@@ -293,6 +321,7 @@ def anthropic_request_to_gemini(
                     sig_by_call, fallback_sig = _signature_maps(reasoning_lookup(anchors) or [])
             used_fallback = False
             seen_tool_use = False
+            attached: list[dict] = []   # images and documents this message's tool results returned
 
             for block in raw_content:
                 if not isinstance(block, dict):
@@ -302,15 +331,8 @@ def anthropic_request_to_gemini(
                     text = block.get("text", "")
                     if text:
                         parts.append({"text": text})
-                elif btype == "image":
-                    source = block.get("source") or {}
-                    if source.get("type") == "base64" and source.get("data"):
-                        parts.append({
-                            "inlineData": {
-                                "mimeType": source.get("media_type", "image/png"),
-                                "data": source["data"],
-                            }
-                        })
+                elif btype in ("image", "document"):
+                    parts.extend(_media_parts(block))
                 elif btype == "tool_use":
                     call_id = str(block.get("id") or "")
                     args = block.get("input")
@@ -333,7 +355,7 @@ def anthropic_request_to_gemini(
                 elif btype == "tool_result":
                     tool_use_id = str(block.get("tool_use_id") or "")
                     name = tool_id_to_name.get(tool_use_id) or str(block.get("name") or "tool")
-                    result_text = _tool_result_content(block)
+                    result_text = _tool_result_content(block, attached)
                     wrapped = {"error": result_text} if block.get("is_error") else {"result": result_text}
                     parts.append({
                         "functionResponse": {
@@ -341,6 +363,9 @@ def anthropic_request_to_gemini(
                             "response": wrapped,
                         }
                     })
+            for number, block in enumerate(attached, 1):
+                parts.append({"text": f"Attachment {number}:"})
+                parts.extend(_media_parts(block))
 
         if not parts:
             continue
@@ -498,20 +523,28 @@ class GeminiResponseTranslator:
             reasoning_tokens=thoughts_raw,
         )
 
-    def _map_finish_reason(self, reason: Optional[str]) -> str:
-        if reason == "MAX_TOKENS":
+    def _map_finish_reason(self, reason: Optional[str]) -> Optional[str]:
+        """Anthropic's stop reason, or None for an answer that broke off."""
+        if reason in ("MAX_TOKENS", "CONTINUATION"):   # both are a token limit
             return "max_tokens"
         if reason in _REFUSAL_FINISH_REASONS:
             return "refusal"
-        return "tool_use" if self._saw_tool_use else "end_turn"
+        if self._saw_tool_use:
+            return "tool_use"
+        return "end_turn" if reason == "STOP" else None
 
     def _emit_terminal(self, finish_reason: Optional[str]) -> Iterator[bytes]:
         if self.finished:
             return
         self.finished = True
+        stop_reason = self._map_finish_reason(finish_reason)
+        if stop_reason is None:
+            # MALFORMED_FUNCTION_CALL, OTHER and the like: as a clean end_turn
+            # the client would take the task for done.
+            yield from self.abort(f"Gemini broke off the answer ({finish_reason}).")
+            return
         yield from self._ensure_started()
         yield from self._close_open_block()
-        stop_reason = self._map_finish_reason(finish_reason)
         yield self._sse("message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": None},

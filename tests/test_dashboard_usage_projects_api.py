@@ -192,6 +192,23 @@ def test_usage_summary_range_param_filters_by_real_elapsed_time(running_server):
     assert body["range"] == "1h"
 
 
+def test_usage_summary_project_split_is_a_share_of_tokens_in_the_range(running_server):
+    import claude_unlimited.db as db
+    now = datetime.now(timezone.utc)
+    rows = [("-Users-a-small", 2, 0)] * 9 + [("-Users-a-big", 1400, 582), ("-Users-a-old", 50_000, 10), (None, 700, 7)]
+    for project_id, tokens_in, tokens_out in rows:
+        ts = now - timedelta(days=30 if project_id == "-Users-a-old" else 0)
+        db.execute("INSERT INTO usage_event (ts, profile_id, project_id, input_tokens, output_tokens)"
+                   " VALUES (?, 'prof-1', ?, ?, ?)", (ts.isoformat(), project_id, tokens_in, tokens_out))
+
+    status, body = _request(f"{running_server}/api/usage/summary?range=1d")
+    assert body["project_split"] == [
+        {"project_id": "-Users-a-big", "display_name": "Users-a-big", "tokens": 1982, "percent": 99.1},
+        {"project_id": "-Users-a-small", "display_name": "Users-a-small", "tokens": 18, "percent": 0.9}]
+    status, body = _request(f"{running_server}/api/usage/summary?range=1y")
+    assert [r["project_id"] for r in body["project_split"]][0] == "-Users-a-old"
+
+
 def test_usage_summary_unrecognized_range_falls_back_to_1w(running_server):
     status, body = _request(f"{running_server}/api/usage/summary?range=nonsense")
     assert body["range"] == "1w"

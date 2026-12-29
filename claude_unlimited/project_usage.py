@@ -24,7 +24,7 @@ def record_request(project_id: str) -> None:
 
 
 def get_counts() -> dict:
-    return {r["project_id"]: r["count"] for r in db.query("SELECT project_id, count FROM project_request")}
+    return {r["project_id"]: r["count"] for r in db.read("SELECT project_id, count FROM project_request")}
 
 
 def reset() -> None:

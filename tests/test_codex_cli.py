@@ -424,7 +424,7 @@ def test_an_error_body_cut_short_frees_the_account_and_rotates(env, monkeypatch)
     gw = Gateway()
     result = gw.handle_codex_cli(*_request())
     assert result.status == 200 and result.profile_id == "b"
-    assert conns[0].closed and "a" not in gw._in_flight
+    assert conns[0].closed and "a" not in gw.serving_now_ids()
 
 
 def test_a_pinned_error_body_cut_short_is_a_400_not_a_5xx(env, monkeypatch):
@@ -433,7 +433,7 @@ def test_a_pinned_error_body_cut_short_is_a_400_not_a_5xx(env, monkeypatch):
     gw = Gateway()
     result = gw.handle_codex_cli(*_request(), forced_profile_id="b")
     assert result.status == 400 and len(conns) == 1
-    assert conns[0].closed and "b" not in gw._in_flight
+    assert conns[0].closed and "b" not in gw.serving_now_ids()
 
 
 def test_a_pinned_account_whose_credential_cannot_be_read_says_so(env, monkeypatch):
@@ -494,3 +494,26 @@ def test_openai_classify_maps_402_to_budget_unavailable():
     from claude_unlimited import openai_observation
     from claude_unlimited.observation import BudgetUnavailable
     assert isinstance(openai_observation.classify(402, {}, datetime.now(timezone.utc)), BudgetUnavailable)
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_cooldown_runs_from_the_failure_not_from_the_request(env, monkeypatch, gateway_clock, answers):
+    _pool()
+    sent = []
+
+    def fake_send(*args, **kwargs):
+        sent.append(1)
+        if len(sent) > 1:
+            return 200, OK_HEADERS, FakeResp(COMPLETED), FakeConn()
+        gateway_clock.now += timedelta(seconds=120)
+        if not answers:
+            raise TimeoutError("timed out")
+        return 503, {}, FakeResp(b"busy"), FakeConn()
+
+    monkeypatch.setattr(codex_cli, "send", fake_send)
+    gw = Gateway()
+    gw.runtime_snapshot()
+    gw._observe("b", gateway_module.ShortRateLimit(retry_after_seconds=60), gateway_clock.now)
+    result = gw.handle_codex_cli(*_request())
+    assert (result.status, result.profile_id) == (200, "b")   # b's own cooldown ended while a hung
+    assert gw._runtime["a"].cooldown_until > gateway_clock.now
