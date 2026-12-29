@@ -79,6 +79,11 @@ def _run_tool(argv: list, **kw):
     return subprocess.run([exe, *argv[1:]], **kw)
 
 
+# The daemon is on this computer. urllib's default opener sends a request to it,
+# and the local credential in the answer, through the proxy http_proxy names.
+_open_local = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+
 def _probe_health(host: str, port: int, timeout: float = 1.0) -> bool:
     """True only if something at host:port answers like this daemon's
     /health, not merely that the port is open."""
@@ -93,7 +98,7 @@ def _running_version(host: str, port: int, timeout: float = 1.0) -> Optional[str
     after an install — "is the one that is up the one just installed?" is the
     right one."""
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=timeout) as resp:
+        with _open_local(f"http://{host}:{port}/health", timeout=timeout) as resp:
             body = json.loads(resp.read())
             if isinstance(body, dict) and body.get("status") == "ok":
                 return body.get("version")
@@ -297,14 +302,14 @@ def _request_models_refresh(host: str, port: int, timeout: float = 0.5) -> None:
     try:
         req = urllib.request.Request(
             f"http://{host}:{port}/api/models/refresh", data=b"", method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_local(req, timeout=timeout) as resp:
             resp.read()
     except Exception:
         pass
 
 
 def _fetch_placeholder_token(host: str, port: int, timeout: float = 2.0) -> str:
-    with urllib.request.urlopen(f"http://{host}:{port}/api/placeholder-token", timeout=timeout) as resp:
+    with _open_local(f"http://{host}:{port}/api/placeholder-token", timeout=timeout) as resp:
         return json.loads(resp.read())["token"]
 
 
@@ -351,7 +356,7 @@ def _spawn_background_daemon(port: int) -> None:
 
 def _fetch_session_token(host: str, port: int, profile_id: str, timeout: float = 2.0) -> str:
     url = f"http://{host}:{port}/api/session-token?profile_id={urllib.parse.quote(profile_id)}"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with _open_local(url, timeout=timeout) as resp:
         return json.loads(resp.read())["token"]
 
 
@@ -359,7 +364,7 @@ def _fetch_distribute_token(host: str, port: int, timeout: float = 2.0) -> str:
     """A session token meaning "spread this session's branches across
     accounts" — the main agent and each subagent get their own pin."""
     url = f"http://{host}:{port}/api/session-token?mode=distribute"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with _open_local(url, timeout=timeout) as resp:
         return json.loads(resp.read())["token"]
 
 
@@ -582,7 +587,7 @@ def _fetch_parity_labels(host: str, port: int, token: str, timeout: float = 2.0)
         req = urllib.request.Request(
             f"http://{host}:{port}/v1/models",
             headers={"Authorization": f"Bearer {token}", "x-api-key": token})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_local(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
         for entry in data.get("data", []):
             mid = entry.get("id")
@@ -1213,6 +1218,28 @@ def _pool_base_url(port: int) -> str:
     return f"http://{LOOPBACK_HOST}:{port}"
 
 
+def _no_proxy_env() -> dict[str, str]:
+    """What keeps a launched program from asking a proxy for the pool's address.
+
+    `claude` with http_proxy set and no exception for this computer sends every
+    request to the proxy, and the daemon never sees one. Both spellings are
+    set, because a program may read only one of them, and what the user listed
+    stays. Empty without a proxy: a no_proxy by itself makes Python programs
+    ignore the proxy settings of macOS and Windows."""
+    if not any(os.environ.get(name) or os.environ.get(name.upper())
+               for name in ("http_proxy", "https_proxy", "all_proxy")):
+        return {}
+    env = {}
+    for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):
+        value = os.environ.get(name) or os.environ.get(other) or ""
+        if value.strip() != "*":  # every host, and only while it stands alone
+            listed = [host.strip() for host in value.split(",")]
+            missing = [host for host in (LOOPBACK_HOST, "localhost") if host not in listed]
+            value = ",".join(filter(None, [value, *missing]))
+        env[name] = value
+    return env
+
+
 def _routing_env(port: int, *, token: Optional[str] = None) -> dict[str, str]:
     """The two variables that point a Claude Code client at the pool.
 
@@ -1711,6 +1738,7 @@ def desktop(port: int) -> int:
           f"{_pool_base_url(port)}")
     print("(previous configuration backed up — `claude-unlimited desktop --revert` undoes this)")
 
+    os.environ.update(_no_proxy_env())
     launched, why = _launch_desktop_app()
     if not launched:
         print(f"Could not launch the app: {why}", file=sys.stderr)
@@ -1902,6 +1930,7 @@ def code(port: int, claude_args: list[str], profile_arg: Optional[str] = None,
         return 1
 
     os.environ.update(_routing_env(port, token=token))
+    os.environ.update(_no_proxy_env())
     # Lets Claude Code fetch GET /v1/models from the pool. NOTE this alone does
     # NOT surface our parity labels: v2.1.263's picker treats discovery as an
     # availability filter over its OWN hard-coded model table and renders the
@@ -1995,6 +2024,7 @@ def codex(port: int, codex_args: list[str], profile_arg: Optional[str] = None) -
         return 1
 
     os.environ[codex_cli.TOKEN_ENV] = token
+    os.environ.update(_no_proxy_env())
     where = f"pinned to {forced_profile.name}" if forced_profile is not None else "rotating ChatGPT accounts"
     print(f"Routing codex through Claude Unlimited at {LOOPBACK_HOST}:{port}, {where} — launching codex…\n")
     sys.stdout.flush()
@@ -2057,6 +2087,7 @@ def grok(port: int, grok_args: list[str], profile_arg: Optional[str] = None) -> 
     home = grok_cli.home_dir(config_module.APP_DIR)
     grok_cli.seed_home(home)
     os.environ.update(grok_cli.launch_env(port, home, token))
+    os.environ.update(_no_proxy_env())
     where = f"pinned to {forced_profile.name}" if forced_profile is not None else "rotating Grok accounts"
     print(f"Routing grok through Claude Unlimited at {LOOPBACK_HOST}:{port}, {where} — launching grok…\n")
     sys.stdout.flush()
@@ -2508,7 +2539,7 @@ def _prime_via_daemon(profile_id: str, port: int = DEFAULT_PORT, timeout: float 
     it. Silent and best-effort: no daemon running, or an unreachable account,
     just means the Dashboard fills in on first real use."""
     try:
-        with urllib.request.urlopen(f"http://{LOOPBACK_HOST}:{port}/api/status", timeout=2.0) as resp:
+        with _open_local(f"http://{LOOPBACK_HOST}:{port}/api/status", timeout=2.0) as resp:
             token = json.loads(resp.read()).get("csrf_token")
         if not token:
             return
@@ -2517,7 +2548,7 @@ def _prime_via_daemon(profile_id: str, port: int = DEFAULT_PORT, timeout: float 
             data=b"{}", method="POST",
             headers={"Content-Type": "application/json", "X-CSRF-Token": token},
         )
-        urllib.request.urlopen(req, timeout=timeout).read()
+        _open_local(req, timeout=timeout).read()
     except Exception:  # noqa: BLE001 - priming never blocks adding an account
         return
 
@@ -2527,7 +2558,7 @@ def _fetch_live_profiles(host: str, port: int, timeout: float = 2.0) -> Optional
     None if it isn't reachable, so reauth() can fall back to listing every
     OAuth Profile from config instead of blocking."""
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/api/profiles", timeout=timeout) as resp:
+        with _open_local(f"http://{host}:{port}/api/profiles", timeout=timeout) as resp:
             return json.loads(resp.read())["profiles"]
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError):
         return None
