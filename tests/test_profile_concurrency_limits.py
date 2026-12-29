@@ -194,14 +194,15 @@ def test_a_codex_profile_is_sent_no_more_turns_than_its_limit(store, monkeypatch
     assert sent == ["s", "s"] and not gw._slots["s"]
 
 
-def test_a_codex_body_closed_before_it_was_read_gives_its_slot_back(store, monkeypatch):
-    save_pool(Pool(profiles=[_codex()]))
+@pytest.mark.parametrize("limit", [1, None])
+def test_a_codex_body_closed_before_it_was_read_gives_its_slot_back(store, monkeypatch, limit):
+    save_pool(Pool(profiles=[_codex(max_concurrency=limit)]))
     _bridge(monkeypatch, [])
     gw = _gateway([])
 
     gw.handle("POST", "/v1/messages", {}, _turn(stream=True)).body_chunks.close()
 
-    assert not gw._slots["s"] and "s" not in gw._in_flight
+    assert not gw._slots.get("s") and not gw.serving_now_ids()
 
 
 @pytest.mark.parametrize("status, error, pinned", [
@@ -226,7 +227,7 @@ def test_an_exception_in_a_codex_turn_gives_its_slot_back(store, monkeypatch):
     with pytest.raises(OSError):
         gw.handle("POST", "/v1/messages", {}, _turn())
 
-    assert not gw._slots["s"] and "s" not in gw._in_flight
+    assert not gw._slots["s"] and not gw.serving_now_ids()
 
 
 def test_a_request_no_profile_can_be_sent_gives_its_slot_back(store, monkeypatch):
@@ -578,7 +579,7 @@ def test_an_exception_after_the_slot_was_taken_gives_it_back(store, monkeypatch,
             gw.handle("POST", "/v1/messages", {}, _turn())
 
     assert held_at_close == ([] if step == "_transport" else [1])
-    assert not gw._slots["s"] and "s" not in gw._in_flight
+    assert not gw._slots["s"] and not gw.serving_now_ids()
     assert _drain(gw.handle("POST", "/v1/messages", {}, _turn())).status == 200
 
 

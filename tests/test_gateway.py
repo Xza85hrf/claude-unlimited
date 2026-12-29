@@ -235,7 +235,7 @@ def test_a_claude_account_over_its_monthly_spend_limit_hands_the_request_on(pool
     assert first.profile_id == second.profile_id
     over = gw.runtime_snapshot()["b" if first.profile_id == "a" else "a"]
     assert over.budget_unavailable and over.cooldown_until > datetime.now(timezone.utc) + timedelta(minutes=50)
-    assert not gw._in_flight - {first.profile_id}
+    assert {pid for pid, _ in gw._in_flight.values()} <= {first.profile_id}
 
 
 def test_a_session_pinned_to_an_account_over_its_spend_limit_gets_the_real_answer(pool_env):
@@ -959,9 +959,7 @@ def test_a_leaked_in_flight_slot_self_heals_and_stops_pinning_used_now(pool_env,
     monkeypatch.setattr(gateway_module.time, "monotonic", lambda: fake_now[0])
     gw = Gateway(transport=lambda req: fake_response(200))
 
-    with gw._lock:
-        gw._in_flight.add("a")
-        gw._in_flight_since["a"] = fake_now[0]  # a request starts and never drains
+    gw._mark_profile_in_use("a")              # a request starts and never drains
 
     assert "a" in gw.in_flight_ids()          # while fresh, correctly "Used now"
     assert gw.seconds_since_last_activity() == 0.0
@@ -987,6 +985,47 @@ def test_waiting_for_an_answer_that_is_not_streamed_keeps_the_pool_busy(pool_env
     gw = Gateway(transport=transport)
     assert gw.handle("POST", "/v1/messages", {}, b'{"stream": false}').status == 200
     assert seen == [({"a"}, False)]
+
+
+def _two_open_answers(monkeypatch, transport=None):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    fake_now = [1000.0]
+    monkeypatch.setattr(gateway_module.time, "monotonic", lambda: fake_now[0])
+    gw = Gateway(transport=transport or (lambda req: fake_response(200)))
+    return gw, fake_now, [gw.handle("POST", "/v1/messages", {}, b"{}").body_chunks for _ in range(2)]
+
+
+def test_an_account_is_in_use_until_its_last_open_answer_ends(pool_env, monkeypatch):
+    gw, fake_now, (first, second) = _two_open_answers(monkeypatch)
+    assert b"".join(first) == b"ok"
+    fake_now[0] += 100
+    assert gw.serving_now_ids() == {"a"} and not gw.is_idle(60)
+    assert b"".join(second) == b"ok"
+    assert gw.serving_now_ids() == set()
+
+
+def test_a_stream_is_in_use_for_as_long_as_it_sends(pool_env, monkeypatch):
+    def endless(req):
+        return UpstreamResponse(status=200, headers={}, body_chunks=iter(lambda: b"x", None),
+                                connection=FakeConnection())
+    gw, fake_now, (stream, other) = _two_open_answers(monkeypatch, endless)
+    other.close()
+    for _ in range(5):
+        fake_now[0] += Gateway._IN_FLIGHT_MAX_SECONDS - 1
+        assert gw.serving_now_ids() == {"a"} and not gw.is_idle(60)
+        next(stream)
+
+
+@pytest.mark.parametrize("close", [True, False])
+def test_an_answer_nobody_reads_does_not_stay_in_use(pool_env, monkeypatch, close):
+    # The client left before the first chunk: closed, or only dropped.
+    gw, _, answers = _two_open_answers(monkeypatch)
+    while answers:
+        answer = answers.pop()
+        if close:
+            answer.close()
+        del answer
+    assert gw.serving_now_ids() == set()
 
 
 def test_force_active_clears_the_previous_profiles_used_now(pool_env):
@@ -1018,7 +1057,7 @@ def test_force_active_keeps_used_now_when_a_request_is_genuinely_in_flight(pool_
     ]))
     gw = Gateway(transport=lambda req: fake_response(200))
     gw._current_profile_id = "a"
-    gw._in_flight.add("a")  # a real request is being served on "a" right now
+    gw._mark_profile_in_use("a")  # a real request is being served on "a" right now
 
     assert gw.force_active("b") is True
     assert "a" in gw.in_flight_ids()  # still genuinely in use, stays lit
@@ -1550,7 +1589,7 @@ def test_is_idle_reflects_real_usage():
     gw._last_active["a"] = real_time.monotonic()
     assert gw.is_idle(600) is False         # just used
     assert gw.seconds_since_last_activity() < 5
-    gw._in_flight.add("a")
+    gw._mark_profile_in_use("a")
     assert gw.seconds_since_last_activity() == 0.0
 
 
@@ -1707,7 +1746,7 @@ def test_an_unexpected_transport_error_does_not_leak_the_in_flight_slot(pool_env
     with pytest.raises(RuntimeError):
         gw.handle("POST", "/v1/messages", {}, b"{}")
 
-    assert gw._in_flight == set()
+    assert gw.serving_now_ids() == set()
 
 
 def test_the_sync_loop_does_not_read_the_keychain_on_every_poll(pool_env, monkeypatch):
