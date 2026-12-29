@@ -1707,7 +1707,7 @@
         <div class="field-row">
           <div class="field-text">
             <div class="field-title" data-i18n="settings.daemon.autostart_label">Start automatically on login</div>
-            <div class="field-sub" data-i18n="settings.daemon.autostart_sub">Registers a launchd agent (macOS)</div>
+            <div class="field-sub" data-i18n="settings.daemon.autostart_sub">Registers a background service with your system</div>
           </div>
           <div class="toggle" id="autostartToggle"><div class="toggle-knob"></div></div>
         </div>
@@ -1746,7 +1746,7 @@
         <div class="field-row">
           <div class="field-text">
             <div class="field-title" data-i18n="settings.process.restart_label">Restart daemon</div>
-            <div class="field-sub" id="processRestartSub" data-i18n="settings.process.restart_sub">Stops and starts the background service (launchd)</div>
+            <div class="field-sub" id="processRestartSub" data-i18n="settings.process.restart_sub">Stops and starts the background service</div>
           </div>
           <div class="btn" id="restartProcessBtn" data-i18n="settings.process.restart_btn">Restart</div>
         </div>
@@ -1852,13 +1852,13 @@
     <div data-sgroup="general" class="section">
       <div class="section-head">
         <div class="section-title" data-i18n="settings.notifications.title">Notifications</div>
-        <div class="section-sub" data-i18n="settings.notifications.sub">Desktop notifications via macOS Notification Center</div>
+        <div class="section-sub" data-i18n="settings.notifications.sub">Desktop notifications on this machine</div>
       </div>
       <div class="section-body">
         <div class="field-row">
           <div class="field-text">
             <div class="field-title" data-i18n="settings.notifications.test_label">Send a test notification</div>
-            <div class="field-sub" data-i18n="settings.notifications.test_sub">Confirms macOS notifications work, and triggers the permission prompt if needed</div>
+            <div class="field-sub" data-i18n="settings.notifications.test_sub">Confirms desktop notifications work, and triggers the permission prompt if needed</div>
           </div>
           <div class="btn" id="testNotificationBtn" data-i18n="settings.notifications.test_btn">Send test</div>
         </div>
@@ -1919,7 +1919,7 @@
         </div>
         <div class="field-row">
           <div class="field-text"><div class="field-title" data-i18n="settings.storage.secrets">Secrets</div></div>
-          <code class="mono" style="font-size:var(--fs-body);color:var(--text-dim);">macOS Keychain</code>
+          <code class="mono" style="font-size:var(--fs-body);color:var(--text-dim);" data-i18n="settings.storage.secrets_place">OS keystore</code>
         </div>
       </div>
     </div>
@@ -2016,7 +2016,7 @@
         <div class="field-row">
           <div class="field-text">
             <div class="field-title" data-i18n="settings.danger.reset_label">Remove all profiles</div>
-            <div class="field-sub" data-i18n="settings.danger.reset_desc">Deletes every stored credential from Keychain. ~/.claude is untouched.</div>
+            <div class="field-sub" data-i18n="settings.danger.reset_desc">Deletes every stored credential from your OS keystore. ~/.claude is untouched.</div>
           </div>
           <div class="btn danger" id="resetBtn" data-i18n="settings.danger.reset_btn">Reset</div>
         </div>
@@ -2047,7 +2047,7 @@
               <span data-i18n="settings.network.copy">Copy</span>
             </div>
           </div>
-          <div class="field-sub" data-i18n="help.cmd.doctor">Checks your install, Keychain access, and configuration — run this first, and any time something seems off.</div>
+          <div class="field-sub" data-i18n="help.cmd.doctor">Checks your install, OS keystore access, and configuration — run this first, and any time something seems off.</div>
         </div>
         <div class="divider"></div>
         <div class="cmd-row">
@@ -2457,7 +2457,7 @@
     <div class="modal-head">
       <div>
         <div class="modal-title" data-i18n="modal.add_profile.title">Add profile</div>
-        <div class="modal-sub" data-i18n="modal.add_profile.storage_note">Stored locally: metadata in config.json, credential in macOS Keychain.</div>
+        <div class="modal-sub" data-i18n="modal.add_profile.storage_note">Stored locally: metadata in config.json, credential in your OS keystore.</div>
       </div>
       <div class="close-btn" id="cancelBtn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -2476,7 +2476,7 @@
           <div class="type-card" data-type-card="import">
             <div class="type-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v13m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></div>
             <div class="type-name" data-i18n="modal.add_profile.type_import_name">Import current login</div>
-            <div class="type-desc" data-i18n="modal.add_profile.type_import_desc">Reuse the account already logged into <span class="mono">claude</span> on this Mac — no re-auth</div>
+            <div class="type-desc" data-i18n="modal.add_profile.type_import_desc">Reuse the account already logged into <span class="mono">claude</span> on this machine — no re-auth</div>
           </div>
           <div class="type-card" data-type-card="api">
             <div class="type-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="3.2"/><path d="M10.3 12.7 18 5m0 0h-3.4M18 5v3.4"/></svg></div>
@@ -2512,7 +2512,7 @@
       <div id="importPane" style="display:none;">
         <div class="check-row" style="cursor:default;">
           <div class="field-text" style="flex:1;">
-            <span class="check-title" data-i18n="modal.add_profile.import_prompt_title">Already logged into Claude Code on this Mac?</span>
+            <span class="check-title" data-i18n="modal.add_profile.import_prompt_title">Already logged into Claude Code on this machine?</span>
             <span class="check-sub" data-i18n="modal.add_profile.import_prompt_desc">Imports its token and resolves your account automatically — no copy/paste, no UUID hunting.</span>
           </div>
           <div class="btn primary" id="importBtn" data-i18n="modal.add_profile.import_btn">Import current login</div>

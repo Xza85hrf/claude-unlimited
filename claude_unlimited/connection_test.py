@@ -80,7 +80,7 @@ def test_connection(profile_id: str, credential: Optional[str] = None) -> dict:
     try:
         stored = secret_store.get_token(profile_id)
     except Exception as exc:  # noqa: BLE001 - surface any backend failure uniformly
-        raise ConnectionTestError("Could not read the stored credential from Keychain.", str(exc)) from exc
+        raise ConnectionTestError("Could not read the stored credential from the OS keystore.", str(exc)) from exc
     unusable = credential_text.stored_problem(stored)
     if unusable:
         raise ConnectionTestError(f"{unusable[0].upper()}{unusable[1:]}.")

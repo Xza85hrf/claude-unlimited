@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 import claude_unlimited.i18n as i18n
@@ -48,3 +50,17 @@ def test_locale_display_names_has_entry_per_locale():
     names = i18n.locale_display_names()
     assert names["en"] == "English"
     assert names["es"] == "Español"
+
+
+# Texts that say which system they are about.
+NAMES_ITS_SYSTEM = {"help.cmd.hud", "help.cmd.install", "help.cmd.purge", "help.widget.body", "help.widget.sub",
+                    "settings.only_my_user.on", "toast.kill_service_sub", "widget.unsupported"}
+
+
+@pytest.mark.parametrize("code", i18n.list_locales())
+def test_a_text_shown_on_every_system_does_not_name_macos(code):
+    """Every system shows the same texts, so "launchd", "macOS Keychain" and
+    "this Mac" were on the page on Linux and Windows too."""
+    found = {key for key, text in i18n.load_locale(code).items()
+             if re.search(r"\bMac\b|macOS|launchd|Keychain\b(?!-)", str(text))}
+    assert found - NAMES_ITS_SYSTEM == set()

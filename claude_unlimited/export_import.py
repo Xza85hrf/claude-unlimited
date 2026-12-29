@@ -108,7 +108,7 @@ def build_export_bundle(
             try:
                 cred = secret_store.get_token(p.id)
             except Exception as exc:
-                raise ExportImportError(f"Could not read credential for {p.name!r} from Keychain: {exc}") from exc
+                raise ExportImportError(f"Could not read credential for {p.name!r} from the OS keystore: {exc}") from exc
             # A refreshed login the keystore would not take beats the spent one
             # it still holds. Both encodings name the refresh token alike.
             cred = unsaved_credentials.newer_than(

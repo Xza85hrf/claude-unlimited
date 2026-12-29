@@ -224,7 +224,7 @@ def _save_credential(profile_id: str, stored: str) -> None:
     try:
         secret_store.set_token(profile_id, stored)
     except Exception as exc:
-        raise ProfileRepositoryError(f"Could not store credential in Keychain: {exc}") from exc
+        raise ProfileRepositoryError(f"Could not store credential in the OS keystore: {exc}") from exc
 
 
 def _checked_credential(credential) -> str:
@@ -432,7 +432,7 @@ def create_profile(
             save_pool(pool)
         except Exception as exc:
             secret_store.delete_token(profile.id)
-            raise ProfileRepositoryError(f"Could not save profile metadata, rolled back Keychain entry: {exc}") from exc
+            raise ProfileRepositoryError(f"Could not save profile metadata, rolled back the keystore entry: {exc}") from exc
 
     activity.record("config", f"{profile.name} added", meta=f"kind={profile.kind}")
     _record_released_forced_subagents(released, profile)

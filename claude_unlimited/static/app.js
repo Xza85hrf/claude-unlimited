@@ -3634,7 +3634,7 @@ async function loadDaemonServiceStatus() {
     const uptime = _lastStatus ? formatDuration(_lastStatus.uptime_seconds) : '';
     const host = window.location.host || 'claude.unlimited:4317';
     let statusText = `up ${uptime} · listening on ${host}`;
-    if (s.installed) statusText += s.running ? ' · installed (auto-start on login)' : ' · installed but not running via launchd';
+    if (s.installed) statusText += s.running ? ' · installed (auto-start on login)' : ' · installed but not running';
     if (sub) sub.textContent = statusText;
   } catch (e) {
     if (sub) sub.textContent = '';
@@ -4079,7 +4079,7 @@ async function importCurrentLogin() {
   const statusEl = document.getElementById('importStatus');
   statusEl.style.display = '';
   statusEl.className = 'import-status';
-  statusEl.textContent = 'Looking for a Claude Code login on this Mac…';
+  statusEl.textContent = 'Looking for a Claude Code login on this machine…';
   try {
     const result = await api('/api/import-claude-code', { method: 'POST', body: '{}' });
     statusEl.className = 'import-status ok';
