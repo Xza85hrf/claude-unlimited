@@ -10,7 +10,6 @@ import time as real_time
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
-
 import pytest
 
 import claude_unlimited.gateway as gateway_module
@@ -2436,14 +2435,6 @@ def test_a_pool_that_is_merely_unreachable_is_not_reported_as_exhausted(pool_env
     gw = Gateway(transport=lambda req: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert result.error == "upstream_unreachable" and "out of capacity" not in result.error_detail
-
-
-@pytest.fixture
-def activity_lines(monkeypatch):
-    lines = []
-    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
-                        lambda category, text, meta=None: lines.append((text, meta)))
-    return lines
 
 
 def test_a_refusal_says_why_each_account_is_out_and_which_is_back_first(pool_env, activity_lines, slept):
