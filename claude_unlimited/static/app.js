@@ -846,7 +846,7 @@ function refreshCurrentView() {
   const activeItem = document.querySelector('.rail-item.active');
   const view = activeItem ? activeItem.dataset.view : 'overview';
   window.scrollTo(0, 0);   // a new view starts at its top, not where the last one was
-  if (view === 'overview') { loadStatus().then(() => loadProfiles()); loadProjectUsage(); loadUsageSummary(); loadActivityPreview(); }
+  if (view === 'overview') { loadStatus().then(() => loadProfiles()); loadUsageSummary(); loadActivityPreview(); }
   if (view === 'profiles') loadProfilesTable();
   if (view === 'activity') loadActivity();
   if (view === 'settings') loadSettings();
@@ -2535,6 +2535,7 @@ const PROJECT_COLORS = ['#43C6FF', '#FF5FA6', '#35D07F', '#FFB020', '#C97BFF', '
 let _lastProjects = [];
 
 function renderProjectUsageList(projects) {
+  _lastProjects = projects;
   const el = document.getElementById('projectUsageList');
   if (!el) return;
   if (!projects.length) {
@@ -2553,19 +2554,6 @@ function renderProjectUsageList(projects) {
         <span class="model-pct mono-num">${valueText}</span>
       </div>`;
   }).join(''));
-}
-
-async function loadProjectUsage(opts = {}) {
-  const el = document.getElementById('projectUsageList');
-  if (!el) return;
-  try {
-    const { projects } = await api('/api/usage/projects', opts);
-    _lastProjects = projects;
-    renderProjectUsageList(projects);
-  } catch (e) {
-    if (e.name === 'AbortError') return;
-    setLiveHtml(el, `<div class="empty">${esc(e.message)}</div>`);
-  }
 }
 
 // ---- usage summary charts (tokens/day, model split, busiest hours, cost) ----
@@ -2848,6 +2836,7 @@ async function loadUsageSummary(opts = {}) {
     renderTokensChart(summary.daily_totals, summary.granularity, summary.bucket_hours);
     renderAccountUsageChart(summary.daily_totals_by_profile, summary.profile_colors, summary.profile_names);
     renderModelSplit(summary.model_split);
+    renderProjectUsageList(summary.project_split);
     renderHeatmap(summary.hourly_histogram);
     renderCostRow(_lastProfiles.length ? _lastProfiles : (await api('/api/profiles', opts)).profiles, summary.cost_by_profile);
     const caption = document.getElementById('tokensSubCaption');
@@ -4379,7 +4368,7 @@ function switchView(view, { history = 'push' } = {}) {
     el.style.display = el.dataset.viewPanel === view ? '' : 'none';
   });
 
-  if (view === 'overview') { loadStatus().then(() => loadProfiles()); loadProjectUsage(); loadUsageSummary(); loadActivityPreview(); }
+  if (view === 'overview') { loadStatus().then(() => loadProfiles()); loadUsageSummary(); loadActivityPreview(); }
   if (view === 'profiles') loadProfilesTable();
   if (view === 'stats') loadStats();
   if (view === 'activity') { renderActivityFilters(); loadActivity(); }
@@ -4452,7 +4441,6 @@ async function pollLiveUpdate() {
       if (summaryDue) _summaryLastPoll = Date.now();
       await Promise.all([
         loadProfiles(opts),
-        loadProjectUsage(opts),
         summaryDue ? loadUsageSummary(opts) : Promise.resolve(),
         loadActivityPreview(opts),
       ]);
@@ -4649,7 +4637,7 @@ document.querySelectorAll('.mini-metric-opt').forEach((el) => {
 document.getElementById('refreshBtn').addEventListener('click', async () => {
   const btn = document.getElementById('refreshBtn');
   btn.classList.add('spinning');
-  await Promise.all([loadStatus().then(() => loadProfiles()), loadProjectUsage(), loadUsageSummary(), loadActivityPreview()]);
+  await Promise.all([loadStatus().then(() => loadProfiles()), loadUsageSummary(), loadActivityPreview()]);
   setTimeout(() => btn.classList.remove('spinning'), 400);
   showToast('success', t('toast.refreshed'), '');
 });
@@ -5273,7 +5261,6 @@ initSettingsNav();
 initWidgetButton();
 loadLocales().then(() => {
   loadStatus().then(() => loadProfiles());
-  loadProjectUsage();
   loadUsageSummary();
   // Restore whatever the URL asks for instead of always opening Overview.
   // After loadLocales so the restored view renders with real labels, and with

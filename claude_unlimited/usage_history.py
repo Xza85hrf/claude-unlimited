@@ -888,17 +888,27 @@ def history_begins(events: list[UsageEvent]) -> Optional[str]:
     return events[0].timestamp if events else None
 
 
-def model_split(events: list[UsageEvent]) -> list[dict]:
+def _token_split(events: list[UsageEvent], field: str) -> list[dict]:
     totals: dict[str, int] = {}
     for e in events:
-        if not e.model:
+        key = getattr(e, field)
+        if not key:
             continue
-        totals[e.model] = totals.get(e.model, 0) + e.input_tokens + e.output_tokens
+        totals[key] = totals.get(key, 0) + e.input_tokens + e.output_tokens
     total = sum(totals.values())
     return [
-        {"model": m, "tokens": t, "percent": round(t / total * 100, 1) if total else 0}
-        for m, t in sorted(totals.items(), key=lambda kv: -kv[1])
+        {field: k, "tokens": t, "percent": round(t / total * 100, 1) if total else 0}
+        for k, t in sorted(totals.items(), key=lambda kv: -kv[1])
     ]
+
+
+def model_split(events: list[UsageEvent]) -> list[dict]:
+    return _token_split(events, "model")
+
+
+def project_split(events: list[UsageEvent]) -> list[dict]:
+    """model_split() by project. Requests no project was found for are left out."""
+    return _token_split(events, "project_id")
 
 
 def hourly_histogram(events: list[UsageEvent]) -> list[int]:

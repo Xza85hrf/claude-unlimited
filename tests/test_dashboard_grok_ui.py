@@ -107,6 +107,10 @@ def test_a_confirmed_action_that_fails_says_so(rendered):
         assert toasts == [["error", "Couldn't complete that action", "offline"]]
 
 
+def test_the_project_card_is_drawn_from_the_usage_summary(rendered):
+    assert rendered["project_card"] == "a-app 99.1%"
+
+
 def test_every_grok_string_the_page_asks_for_exists_in_english():
     en = json.loads((PKG / "locales" / "en.json").read_text(encoding="utf-8"))
     page = (PKG / "static" / "app.js").read_text(encoding="utf-8") + (PKG / "static" / "index.html").read_text(encoding="utf-8")
