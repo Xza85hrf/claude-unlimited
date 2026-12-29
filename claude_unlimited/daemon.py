@@ -1522,9 +1522,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             # key or pasted OAuth token without re-adding the Profile.
             profile_id = path.removeprefix("/api/profiles/").removesuffix("/credential")
             if not any(p.id == profile_id for p in profile_repo.list_profiles()):
-                # update_credential() doesn't check this: it would write an
-                # orphaned secret for an unknown id and no-op the config
-                # update. Checked here so an unknown id gets a clear 404.
+                # update_credential() doesn't say so: it only deletes the
+                # secret again. Checked here so an unknown id gets a clear 404.
                 self._send_json(404, {"error": "not_found", "message": "No profile with that id."})
                 return
             try:

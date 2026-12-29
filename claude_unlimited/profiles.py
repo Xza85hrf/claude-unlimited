@@ -259,22 +259,18 @@ def update_credential(profile_id: str, credential: str, *, refresh_token: Option
     # in-memory state, possibly in another process — notices the fresh
     # credential and clears a stuck AUTH_INVALID state. recover_expired_
     # cooldowns only handles time-based recovery, not this.
-    with CONFIG_LOCK:
-        pool = load_pool()
-        existing = pool.get(profile_id)
-        name = existing.name if existing else profile_id
-        if existing is not None:
-            updated = replace(existing, credential_updated_at=datetime.now(timezone.utc).isoformat())
-            pool.profiles = [updated if p.id == profile_id else p for p in pool.profiles]
-            save_pool(pool)
-
-    activity.record("config", f"{name} credential refreshed")
+    updated = _stamp_credential_updated_at(profile_id)
+    if updated is not None:
+        activity.record("config", f"{updated.name} credential refreshed")
 
 
-def _stamp_credential_updated_at(profile_id: str) -> None:
+def _stamp_credential_updated_at(profile_id: str) -> Optional[Profile]:
     """Shared by update_credential() and update_credential_raw(): both need
     the same Profile.credential_updated_at signal that gateway.py's
-    _sync_snapshot reads, whichever module owns the encoding."""
+    _sync_snapshot reads, whichever module owns the encoding.
+
+    None when there is no such Profile: it can be removed while its login is
+    being renewed, and nothing else would ever delete one stored after that."""
     with CONFIG_LOCK:
         pool = load_pool()
         existing = pool.get(profile_id)
@@ -282,6 +278,19 @@ def _stamp_credential_updated_at(profile_id: str) -> None:
             updated = replace(existing, credential_updated_at=datetime.now(timezone.utc).isoformat())
             pool.profiles = [updated if p.id == profile_id else p for p in pool.profiles]
             save_pool(pool)
+            return updated
+    if was_removed(profile_id):
+        secret_store.delete_token(profile_id)
+    return None
+
+
+def was_removed(profile_id: str) -> bool:
+    """Whether config.json names no such Profile any more. A missing or
+    unreadable one says nothing about it, so that never costs a login."""
+    try:
+        return config_module.CONFIG_FILE.exists() and load_pool().get(profile_id) is None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def update_credential_raw(profile_id: str, encoded_blob: str) -> None:
