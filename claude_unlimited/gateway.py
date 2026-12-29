@@ -1914,6 +1914,7 @@ class Gateway:
                 continue
 
             attempt.connection = resp.connection
+            now = datetime.now(timezone.utc)   # a Retry-After date counts from the answer
             observation = classify(resp.status, filter_response_headers(resp.headers), now)
             self._touch_slot(slot)
 
@@ -1969,6 +1970,7 @@ class Gateway:
                         attempt_body = json.loads(send_body)
                         attempt_body["messages"] = repaired_history
                         send_body = json.dumps(attempt_body).encode("utf-8")
+                        now = datetime.now(timezone.utc)
                         observation = classify(resp.status, filter_response_headers(resp.headers), now)
                         activity.record("session", "Retried rejected historical thinking signature",
                                         meta="one request-only repair; active tool turn preserved")
@@ -2400,6 +2402,7 @@ class Gateway:
 
         codex_headers = _filter_openai_headers(result.headers)
         known_rt = self._runtime.get(profile.id)
+        now = datetime.now(timezone.utc)   # a Retry-After date counts from the answer
         observation = backend.classify(
             result.status, codex_headers, now, error_text=result.error_text,
             period_end=known_rt.resets_at if known_rt is not None else None)
@@ -2719,6 +2722,7 @@ class Gateway:
                 continue
 
             filtered = _filter_openai_headers(resp_headers)
+            now = datetime.now(timezone.utc)
             observation = openai_observation.classify(status, filtered, now)
             if status == 429:
                 # The headers may not say when the window reopens; codex's own
@@ -3032,6 +3036,7 @@ class Gateway:
                 continue
 
             known = self._runtime.get(profile.id)
+            now = datetime.now(timezone.utc)
             observation = grok_observation.classify(
                 status, _filter_openai_headers(resp_headers), now,
                 error_text=raw.decode("utf-8", errors="replace") if status >= 400 else None,
@@ -3558,6 +3563,7 @@ class Gateway:
             retry_resp = self._again_without_images(profile, retry_req, self._transport(retry_req))
         except (OSError, http.client.HTTPException):
             return None
+        now = datetime.now(timezone.utc)
         retry_observation = classify(retry_resp.status, filter_response_headers(retry_resp.headers), now)
         activity.record("config", f"{profile.name} — retried with its default model",
                          meta=f"{requested_model} unavailable, used {profile.default_model} instead")

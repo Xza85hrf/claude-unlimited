@@ -8,6 +8,7 @@ import ssl
 import time
 import time as real_time
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 
 import pytest
@@ -282,6 +283,21 @@ def test_a_cooldown_runs_from_the_failure_not_from_the_request(pool_env, gateway
     gw = Gateway(transport=transport)
     gw.handle("POST", "/v1/messages", {}, b"{}")
     assert gw._runtime["a"].cooldown_until == gateway_clock.now + timedelta(seconds=pause)
+
+
+def test_a_retry_after_date_is_kept_however_late_the_answer_came(pool_env, gateway_clock):
+    save_pool(Pool(profiles=[_api("a", 1), _api("b", 2)]))
+    back = gateway_clock.now + timedelta(seconds=300)
+
+    def transport(req):
+        if req.headers["x-api-key"] != "tok-a":
+            return fake_response(200)
+        gateway_clock.now += timedelta(seconds=100)
+        return fake_response(429, {"retry-after": format_datetime(back, usegmt=True)})
+
+    gw = Gateway(transport=transport)
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert gw._runtime["a"].cooldown_until == back
 
 
 def test_an_account_whose_cooldown_ends_during_a_timeout_takes_the_request(pool_env, gateway_clock):
