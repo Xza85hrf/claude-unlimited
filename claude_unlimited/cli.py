@@ -888,6 +888,7 @@ def restart(port: int) -> int:
     the running process keeps serving whatever it started with."""
     _banner()
     service = daemon_installer.status()
+    old_pid = _recorded_pid()
 
     if service["installed"]:
         # A daemon that `cu code` or `start` spawned while the service was
@@ -895,23 +896,33 @@ def restart(port: int) -> int:
         # health probe below would pass against the stale one.
         if _launchd_owns_the_daemon(port, service.get("pid")):
             print(f"Restarting the background service; open answers get up to {STOP_DRAIN_SECONDS} s to finish…")
+            stopped = True   # start() ends it, or raises
         else:
-            _stop_running_daemon(port)
+            stopped = _stop_running_daemon(port)
         try:
             daemon_installer.start()  # atomic stop+start
         except daemon_installer.DaemonInstallerError as exc:
             print(f"Could not restart the service: {exc}", file=sys.stderr)
             return 1
     else:
-        _stop_running_daemon(port)
-        _spawn_background_daemon(port)
+        stopped = _stop_running_daemon(port)
+        if stopped:
+            _spawn_background_daemon(port)
 
-    for _ in range(20):
-        if _probe_health(LOOPBACK_HOST, port, timeout=0.5):
+    for _ in range(20 if stopped or service["installed"] else 0):
+        # Something answered all along: the old daemon, or a new one that the
+        # service manager started at once. A daemon records its pid only after
+        # it got the port, so a new pid there means a new daemon.
+        replaced = stopped or _recorded_pid() not in (None, old_pid)
+        if replaced and _probe_health(LOOPBACK_HOST, port, timeout=0.5):
             print(f"Restarted — http://{LOOPBACK_HOST}:{port}/")
             return 0
         time.sleep(0.5)
 
+    if not stopped and _probe_health(LOOPBACK_HOST, port, timeout=0.5):
+        print(f"Not restarted: the daemon that was already on {LOOPBACK_HOST}:{port} still answers. "
+              "Stop it where it was started, then run `claude-unlimited restart` again.", file=sys.stderr)
+        return 1
     print(f"The daemon did not come back on {LOOPBACK_HOST}:{port}.", file=sys.stderr)
     print("Start it yourself with `claude-unlimited start`.", file=sys.stderr)
     return 1
@@ -1004,14 +1015,15 @@ def _wait_for_stopping_daemon(port: int) -> bool:
     return True
 
 
-def _stop_running_daemon(port: int, timeout: float = 8.0) -> None:
+def _stop_running_daemon(port: int, timeout: float = 8.0) -> bool:
     """Stops a daemon that the service manager does not own.
 
     install.sh starts one detached and `claude-unlimited start` runs one in a
     terminal; neither is a launchd/systemd job, so deregistering the service
     does not touch them and the dashboard keeps answering. Uses the pid the
     daemon records on every start, then confirms the port actually stopped
-    responding rather than assuming the signal worked."""
+    responding rather than assuming the signal worked. False if something
+    still answers there."""
     pid = _recorded_pid()
     if pid:
         for sig in _STOP_SIGNALS:
@@ -1057,8 +1069,9 @@ def _stop_running_daemon(port: int, timeout: float = 8.0) -> None:
         print(f"WARNING: something is still serving {LOOPBACK_HOST}:{port}. "
               "Stop it before the files are removed, or it will keep running "
               "against deleted code.")
-    else:
-        print("Daemon: stopped")
+        return False
+    print("Daemon: stopped")
+    return True
 
 
 def purge(port: int = DEFAULT_PORT, assume_yes: bool = False) -> int:

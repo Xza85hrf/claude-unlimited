@@ -407,8 +407,13 @@ def test_restart_with_the_service_installed_first_stops_a_stray_daemon(monkeypat
     from claude_unlimited import cli
 
     calls = []
+
+    def stop(port):
+        calls.append(("stop", port))
+        return True
+
     monkeypatch.setattr(cli.daemon_installer, "status", lambda: {"installed": True})
-    monkeypatch.setattr(cli, "_stop_running_daemon", lambda port: calls.append(("stop", port)))
+    monkeypatch.setattr(cli, "_stop_running_daemon", stop)
     monkeypatch.setattr(cli.daemon_installer, "start", lambda: calls.append(("service-start",)))
     monkeypatch.setattr(cli, "_probe_health", lambda *a, **k: True)
     assert cli.restart(4317) == 0
