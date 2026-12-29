@@ -1,9 +1,13 @@
 import io
 import json
+import shutil
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
 import claude_unlimited.oauth_login as login_module
+import claude_unlimited.openai_login as openai_login
 from claude_unlimited.oauth_login import (
     OAuthLoginError,
     refresh_access_token,
@@ -201,3 +205,34 @@ def test_refresh_access_token_raises_clear_error_when_curl_times_out(monkeypatch
 
     with pytest.raises(OAuthLoginError, match="Timed out"):
         refresh_access_token("ref-old")
+
+
+@pytest.mark.skipif(not shutil.which("curl"), reason="needs curl")
+@pytest.mark.parametrize("option", ["include", "trace-ascii = trace.txt"])
+@pytest.mark.parametrize("module", [login_module, openai_login], ids=["claude", "chatgpt"])
+def test_a_renewal_does_not_follow_the_users_curlrc(monkeypatch, tmp_path, module, option):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"access_token": "tok-new", "refresh_token": "ref-new"}')
+
+        def log_message(self, *args):
+            pass
+
+    (tmp_path / ".curlrc").write_text(option + "\n")
+    monkeypatch.setenv("CURL_HOME", str(tmp_path))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.chdir(tmp_path)
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        monkeypatch.setattr(module, "TOKEN_ENDPOINT", f"http://127.0.0.1:{server.server_address[1]}/")
+        try:
+            tokens = module.refresh_access_token("ref-old")
+        finally:
+            server.shutdown()
+            thread.join()
+    assert (tokens.access_token, tokens.refresh_token) == ("tok-new", "ref-new")
+    assert not (tmp_path / "trace.txt").exists()

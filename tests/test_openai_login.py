@@ -52,7 +52,7 @@ def test_refresh_access_token_sends_the_real_confirmed_payload_shape(monkeypatch
     assert tokens.access_token == "tok-new"
     assert tokens.refresh_token == "ref-new"
     assert tokens.id_token == "idtok-new"
-    assert captured["cmd"][4] == login_module.TOKEN_ENDPOINT
+    assert login_module.TOKEN_ENDPOINT in captured["cmd"]
     assert login_module.TOKEN_ENDPOINT == "https://auth.openai.com/oauth/token"
     assert captured["payload"]["grant_type"] == "refresh_token"
     assert captured["payload"]["refresh_token"] == "ref-old"

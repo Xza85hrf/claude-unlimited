@@ -89,7 +89,10 @@ def _post_json_via_curl(url: str, payload: bytes, timeout: float,
     try:
         try:
             proc = subprocess.run(
-                ["curl", "-sS", "--compressed", "-X", "POST", url,  # --compressed: Accept-Encoding like axios, curl decodes the body
+                # -q, which counts only as the first argument: no ~/.curlrc. A trace
+                # option there writes the tokens to a file, and `include` puts the
+                # headers into the answer, so that the new refresh token is lost.
+                ["curl", "-q", "-sS", "--compressed", "-X", "POST", url,  # --compressed: Accept-Encoding like axios, curl decodes the body
                  *header_args,
                  "--data-binary", "@-",
                  "-D", header_path,  # separate file, so stdout stays body-only (see -w below)
