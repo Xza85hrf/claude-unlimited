@@ -62,3 +62,20 @@ def test_a_popup_is_used_with_the_arrow_keys_and_gives_the_focus_back(keyboard):
         ["Escape", "anchor", 1, False, True],
         ["Tab", "anchor", 2, False, True],   # not prevented: the browser moves on from the control
     ]
+
+
+def test_a_screen_reader_is_told_the_language_and_which_profile_a_control_belongs_to(keyboard):
+    assert '<html lang="en">' in (STATIC / "index.html").read_text(encoding="utf-8")
+    assert keyboard["language"] == "es"
+    name = "A &amp; &quot;B&quot; $&amp;"
+    assert keyboard["names"] == [[f"on: {name}", f"menu: {name}"]] * 2
+
+
+def test_the_menu_of_a_row_changes_the_order(keyboard):
+    """The order is a, c, b; c and b share a priority. The focus follows the row."""
+    assert keyboard["moves"] == {
+        "first_up": ["no move"], "last_down": ["no move"],
+        "first_down": ["/api/profiles/c = 1", "/api/profiles/a = 2", "/api/profiles/b = 3",
+                       "success = now 2", "focus kept"],
+        "last_up": ["/api/profiles/c = 3", "success = now 2", "focus kept"],
+    }

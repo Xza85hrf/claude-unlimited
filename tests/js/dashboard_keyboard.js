@@ -95,4 +95,42 @@ for (const key of ['ArrowDown', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'a', 'Esc
   out.popup.steps.push([key, place(), closed, event.prevented, event.stopped]);
 }
 
-console.log(JSON.stringify(out));
+(async () => {
+  // What a screen reader is told: the page's language, and a name for each row's switch and menu button.
+  sandbox.api = async () => ({ strings: { 'profiles.enabled_label': 'on: {name}', 'profiles.menu_label': 'menu: {name}',
+    'profiles.moved': 'now {n}' } });
+  await run("setLanguage('es', { persist: false })");
+  out.language = document.documentElement.lang;
+  const row = { id: 'a', name: 'A & "B" $&', enabled: true, kind: 'oauth', priority: 1, switch_threshold: 98 };
+  out.names = ['renderProfileCard', 'renderProfileTableRow'].map((render) =>
+    [...run(render)(row).matchAll(/aria-label="([^"]*)"/g)].map((match) => match[1]));
+
+  // Move up / Move down in the menu of the first and the second of three rows (two share a priority).
+  const writes = [];
+  sandbox.api = async (url, opts) => { writes.push([url, JSON.parse(opts.body).priority]); };
+  sandbox.loadProfilesTable = sandbox.loadProfiles = async () => { document.activeElement = document.body; };
+  sandbox.showToast = (kind, title) => { writes.push([kind, title]); };
+  document.querySelector = () => null;
+  const choose = async (id, action) => {
+    run(`_lastProfiles = ${JSON.stringify([{ id: 'c', priority: 2 }, { id: 'a', priority: 1 }, { id: 'b', priority: 2 }])}`);
+    writes.length = 0;
+    const pop = new Element();
+    const item = new Element();
+    item.dataset.menuAction = action;
+    pop.querySelectorAll = () => {   // read from the markup the menu was given
+      const tag = pop.innerHTML.match(new RegExp(`<[^>]*data-menu-action="${action}"[^>]*>`))[0];
+      if (tag.includes('aria-disabled="true"')) item.setAttribute('aria-disabled', 'true');
+      return [item];
+    };
+    document.createElement = () => pop;
+    const redrawn = new Element();   // the row's button after the move
+    const button = new Element();
+    button.closest = () => ({ querySelector: (selector) => (selector.includes(`"${id}"`) ? redrawn : null) });
+    run('openProfileKebabMenu')(button, id);
+    await item.handlers.click({ stopPropagation() {} });
+    return [...writes.map((write) => write.join(' = ')), document.activeElement === redrawn ? 'focus kept' : 'no move'];
+  };
+  out.moves = { first_up: await choose('a', 'move_up'), first_down: await choose('a', 'move_down'),
+    last_up: await choose('b', 'move_up'), last_down: await choose('b', 'move_down') };
+  console.log(JSON.stringify(out));
+})();

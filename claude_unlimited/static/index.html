@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <!-- Without this the Dashboard renders at desktop width on a phone and
@@ -837,6 +837,7 @@
                color: var(--text); cursor: pointer; }
   .menu-item svg { width: 14px; height: 14px; color: var(--text-faint); flex-shrink: 0; }
   .menu-item:hover { background: var(--bg-panel); }
+  .menu-item[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
   .menu-item.danger { color: var(--bad); }
   .menu-item.danger svg { color: var(--bad); }
   .menu-divider { height: 1px; background: var(--border); margin: 5px 4px; }
