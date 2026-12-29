@@ -2168,6 +2168,11 @@ class _DaemonHTTPServer(ThreadingHTTPServer):
     matter of course; socketserver's default prints a full traceback to the
     error log for each one, which buries the errors that matter."""
 
+    # Connections the OS holds until the accept loop takes them. socketserver
+    # asks for 5; past that Linux drops a new one, and the client only tries
+    # again a second later. Every request here is a connection of its own.
+    request_queue_size = 128
+
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionResetError)):

@@ -1,5 +1,6 @@
 import json
 import threading
+import socket
 import urllib.request
 
 import pytest
@@ -149,3 +150,16 @@ def test_a_client_hanging_up_mid_reply_is_not_logged_as_an_error(capsys):
         except Exception:
             server.handle_error(None, ("127.0.0.1", 1))
         assert ("real bug" in capsys.readouterr().err) is logged
+
+
+def test_many_clients_can_connect_at_the_same_moment():
+    # Nothing accepts here, so every connection has to find room in the queue.
+    server = make_server(host="127.0.0.1", port=0)
+    clients = []
+    try:
+        for _ in range(100):
+            clients.append(socket.create_connection(server.server_address, timeout=5))
+    finally:
+        for client in clients:
+            client.close()
+        server.server_close()
