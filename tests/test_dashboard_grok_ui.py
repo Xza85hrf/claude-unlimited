@@ -65,6 +65,25 @@ def test_a_codex_detail_modal_shows_its_request_limits_and_saves_them(rendered):
     assert "max_concurrency" not in rendered["grok_detail_save"]   # a save of it would be refused
 
 
+DISABLED = [["success", "Profile disabled", "Grok A"]]
+CHANGES = {   # what each control sends, and the message after a save
+    "card_switch": ({"enabled": False}, []), "table_switch": ({"enabled": False}, DISABLED),
+    "menu_switch": ({"enabled": False}, DISABLED), "switch_threshold": ({"switch_threshold": 50}, []),
+    "token_limit": ({"token_threshold": 2000}, []), "no_token_limit": ({"token_threshold": None}, []),
+}
+
+
+def test_a_refused_change_to_a_profile_says_why_and_leaves_the_page_as_it_is(rendered):
+    assert {name: seen["refused"] for name, seen in rendered["changes"].items()} == {
+        name: {"toasts": [["error", "Couldn't save profile", "offline"]], "sent": [change], "read_again": False}
+        for name, (change, _) in CHANGES.items()}
+
+
+def test_a_saved_change_to_a_profile_is_drawn(rendered):
+    assert {name: seen["saved"] for name, seen in rendered["changes"].items()} == {
+        name: {"toasts": toasts, "sent": [change], "read_again": True} for name, (change, toasts) in CHANGES.items()}
+
+
 def test_the_model_table_merges_the_grok_list_by_claude_model_and_keeps_rows_only_in_one(rendered):
     # codex list: opus, sonnet; grok list: opus, haiku -> opus shares a row, sonnet has no Grok pair, haiku is Grok-only
     assert rendered["map_rows"] == ["gmodel_0=grok-x", "geffort_0=high", "gmodel_1=", "geffort_1=",
