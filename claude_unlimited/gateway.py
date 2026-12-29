@@ -1976,7 +1976,7 @@ class Gateway:
             if profile.kind == "oauth" and resp.status == 429 and isinstance(observation, ShortRateLimit):
                 try:
                     error_body, resp = _peek_error_body(resp)
-                except (OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException) as exc:
                     # As for the other error bodies read here: a partial one
                     # cannot be relayed as a complete answer.
                     resp.connection.close()

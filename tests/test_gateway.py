@@ -493,7 +493,7 @@ def test_out_of_reach_a_claude_only_pool_keeps_every_account(pool_env, fail, pin
     assert (result.status, result.error) == (503, "upstream_unreachable")
     assert "Could not reach Anthropic" in result.error_detail
     assert set(asked) == {"Bearer tok-a"}                      # b was not tried: it uses the same address
-    assert gw._in_flight == set()
+    assert not gw._in_flight
     assert {rt.state for rt in gw.runtime_snapshot().values()} == {ProfileState.ELIGIBLE}
     down[0] = False
     again = gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id=pinned)
