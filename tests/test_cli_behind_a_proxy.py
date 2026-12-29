@@ -18,6 +18,8 @@ import pytest
 import claude_unlimited.cli as cli
 from claude_unlimited.config import Pool, Profile, Settings
 
+NAMES = [spelling for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+         for spelling in (name, name.upper())]
 ANSWER = {"status": "ok", "version": "1.2.3", "token": "local", "csrf_token": "c", "profiles": [], "data": []}
 
 
@@ -25,9 +27,8 @@ ANSWER = {"status": "ok", "version": "1.2.3", "token": "local", "csrf_token": "c
 def environment():
     """No proxy settings of the machine, and nothing a launch sets stays behind."""
     with mock.patch.dict(os.environ):
-        for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        for name in NAMES:
             os.environ.pop(name, None)
-            os.environ.pop(name.upper(), None)
         yield
 
 
@@ -93,11 +94,12 @@ def test_the_installer_asks_the_daemon_directly():
 
 @pytest.fixture
 def launched(monkeypatch, tmp_path):
-    """Runs a launch command and returns the environment its program would start with."""
+    """Runs a launch command and returns the proxy variables its program would start with."""
     seen = []
 
     def start(*args, **kwargs):
-        seen.append(dict(os.environ))
+        # Asked one by one: on Windows both spellings are one variable.
+        seen.append({name: os.environ[name] for name in NAMES if name in os.environ})
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     pool = Pool(profiles=[

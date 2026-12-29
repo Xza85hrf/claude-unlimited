@@ -261,6 +261,7 @@ def test_a_refused_save_adds_nothing_to_a_relayed_answer(running_server, monkeyp
     base, _ = running_server
 
     def fail_late(self, method, path):
+        self.rfile.read(int(self.headers["Content-Length"]))   # what is left unread can reset the connection
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"half an answer")

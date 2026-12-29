@@ -16,7 +16,7 @@ def texts():
     if not node:
         pytest.skip("node is not installed")
     run = subprocess.run([node, str(Path(__file__).parent / "js" / "dashboard_render.js")],
-                         capture_output=True, text=True, timeout=60)
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert run.returncode == 0, run.stderr
     return json.loads(run.stdout)["texts"]
 
