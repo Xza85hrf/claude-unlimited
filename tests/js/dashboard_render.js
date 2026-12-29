@@ -20,7 +20,8 @@ function makeEl(id) {
       toggle: (c, on) => { (on === undefined ? !classes.has(c) : on) ? classes.add(c) : classes.delete(c); },
       contains: (c) => classes.has(c),
     },
-    addEventListener() {}, setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    attrs: {}, setAttribute(k, v) { base.attrs[k] = String(v); },
+    addEventListener() {}, getAttribute() { return null; }, removeAttribute() {},
     querySelector: () => makeEl('q'), querySelectorAll: () => [], appendChild() {}, remove() {},
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
     replaceChildren() {}, closest: () => null, focus() {}, click() {},
@@ -46,7 +47,7 @@ const sandbox = {
   MutationObserver: class { observe() {} disconnect() {} }, requestAnimationFrame() {}, AbortController, URLSearchParams, Intl, Date, Math, JSON,
   fetch: async (url, opts = {}) => {
     calls.push({ url, method: opts.method || 'GET', body: opts.body || null });
-    const hit = responses[url];
+    const hit = await responses[url];
     return { ok: !!hit, status: hit ? 200 : 404, json: async () => hit || { error: 'offline' } };
   },
 };
@@ -244,6 +245,38 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   responses[statsUrl] = { totals: unknown, by_model: [unknown] };
   await run('delete _lastLiveHtml.statsBody; loadStats()');
   out.stats_unpriced = text(run('_lastLiveHtml.statsBody'));
+  // Two periods chosen quickly, the first one's answer last; then reads that fail.
+  run(`setLiveHtml = (el, html) => { if (el) _lastLiveHtml[el.id] = html; }`);
+  out.periods = {};
+  for (const [page, load, range, body] of [
+    ['stats', 'loadStats', '_statsRange', 'statsBody'], ['summary', 'loadUsageSummary', '_usageRange', 'costRow']]) {
+    const url = (r) => `/api/usage/${page}?range=${r}`;
+    const answer = (r, cost) => ({ range: r, totals: { cost_usd: cost }, daily_totals: [], daily_totals_by_profile: [],
+      profile_colors: {}, profile_names: {}, model_split: [], hourly_histogram: [], cost_by_profile: { k1: cost } });
+    const show = (r) => run(`${range} = '${r}'; ${load}()`);
+    const seen = () => ({ text: text(run(`_lastLiveHtml.${body} || ''`)), busy: document.getElementById(body).attrs['aria-busy'] });
+    const got = out.periods[page] = {};
+    run(`_lastProfiles = [{ id: 'k1', name: 'Key', kind: 'api' }]; delete _lastLiveHtml.${body}`);
+    await show('1h');
+    got.first_failed = seen();
+    let late;
+    responses[url('1y')] = new Promise((resolve) => { late = resolve; });
+    responses[url('1d')] = answer('1d', 7);
+    responses[url('1w')] = answer('1w', 55);
+    await show('1w');
+    const old = show('1y');
+    got.waiting = seen();
+    await show('1d');
+    late(answer('1y', 999));
+    await old;
+    got.late = seen();
+    delete responses[url('1d')];
+    delete responses[url('1m')];
+    await show('1d');
+    got.refresh_failed = seen();
+    await show('1m');
+    got.switch_failed = seen();
+  }
 
   console.log(JSON.stringify(out, null, 2));
 })().catch((e) => { console.error(e); process.exit(1); });

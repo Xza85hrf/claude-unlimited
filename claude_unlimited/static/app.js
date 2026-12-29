@@ -1118,6 +1118,7 @@ function mountStatsChart(host, buckets, series, granularity) {
 }
 
 let _statsFingerprint = null;
+let _statsShown = null;   // the period whose figures are on screen
 let _statsLastPoll = 0;
 const STATS_POLL_MS = 10000;
 // The overview's usage card, for the same reason (see pollLiveUpdate).
@@ -1127,13 +1128,22 @@ const SUMMARY_POLL_MS = 5000;
 async function loadStats(opts = {}) {
   const el = document.getElementById('statsBody');
   if (!el) return;
+  const range = _statsRange;
+  el.setAttribute('aria-busy', _statsShown !== null && _statsShown !== range);
   let data;
   try {
-    data = await api(`/api/usage/stats?range=${encodeURIComponent(_statsRange)}`, opts);
+    data = await api(`/api/usage/stats?range=${encodeURIComponent(range)}`, opts);
   } catch (e) {
-    if (e.name === 'AbortError') return;
+    if (e.name === 'AbortError' || range !== _statsRange) return;
+    if (range === _statsShown) return;   // one failed refresh: the figures on screen are still this period's
+    _statsFingerprint = _statsShown = null;
+    statsDestroyPlot();
+    setLiveHtml(el, `<div class="empty">${esc(t('stats.load_failed'))}</div>`);
+    el.setAttribute('aria-busy', false);
     return;
   }
+  // The answer for a period chosen earlier can arrive last.
+  if (range !== _statsRange) return;
   // pollLiveUpdate calls this every second. Rebuilding the chart that often
   // destroys the canvas under the pointer — the cursor freezes and the
   // readout sticks. Only re-render when the payload actually changed.
@@ -1143,6 +1153,8 @@ async function loadStats(opts = {}) {
   ]);
   if (fingerprint === _statsFingerprint && _statsPlot) return;
   _statsFingerprint = fingerprint;
+  _statsShown = range;
+  el.setAttribute('aria-busy', false);
   statsDestroyPlot();
 
   const tt = data.totals || {};
@@ -2836,10 +2848,22 @@ const RANGE_CAPTION_KEYS = {
 };
 
 let _usageRange = localStorage.getItem('cu-usage-range') || '1w';
+let _usageShown = null;   // the period whose figures are on screen
 
 async function loadUsageSummary(opts = {}) {
+  const range = _usageRange;
+  const charts = document.getElementById('usageCharts'), costRow = document.getElementById('costRow');
+  const busy = _usageShown !== null && _usageShown !== range;
+  charts.setAttribute('aria-busy', busy);
+  costRow.setAttribute('aria-busy', busy);
   try {
-    const summary = await api(`/api/usage/summary?range=${encodeURIComponent(_usageRange)}`, opts);
+    const summary = await api(`/api/usage/summary?range=${encodeURIComponent(range)}`, opts);
+    const profiles = _lastProfiles.length ? _lastProfiles : (await api('/api/profiles', opts)).profiles;
+    // The answer for a period chosen earlier can arrive last.
+    if (range !== _usageRange) return;
+    _usageShown = range;
+    charts.setAttribute('aria-busy', false);
+    costRow.setAttribute('aria-busy', false);
     applyMiniChartStyle('tokens', currentMiniChartStyle('tokens'));
     applyMiniChartStyle('model', currentMiniChartStyle('model'));
     applyMiniChartStyle('account', currentMiniChartStyle('account'));
@@ -2849,12 +2873,15 @@ async function loadUsageSummary(opts = {}) {
     renderAccountUsageChart(summary.daily_totals_by_profile, summary.profile_colors, summary.profile_names);
     renderModelSplit(summary.model_split);
     renderHeatmap(summary.hourly_histogram);
-    renderCostRow(_lastProfiles.length ? _lastProfiles : (await api('/api/profiles', opts)).profiles, summary.cost_by_profile);
+    renderCostRow(profiles, summary.cost_by_profile);
     const caption = document.getElementById('tokensSubCaption');
     if (caption) caption.textContent = t(RANGE_CAPTION_KEYS[summary.range] || RANGE_CAPTION_KEYS['1w']);
   } catch (e) {
-    if (e.name === 'AbortError') return;
+    if (e.name === 'AbortError' || range !== _usageRange) return;
     // Overview stays usable even if usage data can't be loaded.
+    if (range === _usageShown) return;
+    setLiveHtml(costRow, `<div class="empty">${esc(t('stats.load_failed'))}</div>`);
+    costRow.setAttribute('aria-busy', false);
   }
 }
 

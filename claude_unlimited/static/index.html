@@ -620,6 +620,8 @@
   .stats-kv b { font-weight: 600; font-variant-numeric: tabular-nums; }
   .stats-legend b { display: inline-flex; align-items: center; gap: 6px; font-weight: 400; }
   .stats-legend i { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  /* Figures of the period chosen before, until the new ones arrive. The delay keeps a quick answer from flickering. */
+  [aria-busy="true"] { opacity: .4; transition: opacity .15s .2s; }
   .stats-rank { display: flex; flex-direction: column; gap: 11px; }
   .stats-r .top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 5px; }
   .stats-r .top b { font-size: var(--fs-body); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1264,7 +1266,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
           </div>
         </div>
-        <div class="usage-grid">
+        <div class="usage-grid" id="usageCharts">
           <div class="chart-card">
             <div class="chart-head">
               <!-- No static title: this card's granularity changes with the
@@ -1384,7 +1386,7 @@
         </div>
       </div>
     </div>
-    <div id="statsBody"></div>
+    <div id="statsBody"><div class="empty" data-i18n="empty.loading">Loading…</div></div>
   </div>
 
   <div class="view" data-view-panel="activity" style="display:none">
