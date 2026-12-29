@@ -495,6 +495,9 @@ const INTERACTIVE_SELECTOR = [
 // checkboxes, whose click is handled by the row around them.
 const SWITCH_SELECTOR = '.toggle';
 const CHECKBOX_SELECTOR = '.checkbox';
+// Buttons that pick one of a few. Which one is picked shows only in its class,
+// so a screen reader has to be told.
+const CHOICE_SELECTOR = '.seg-btn, .seg2-item, .mini-chart-opt, .mini-metric-opt, .filter-chip, .type-card';
 
 function applyA11ySemantics(root) {
   const scope = root && root.querySelectorAll ? root : document;
@@ -510,6 +513,9 @@ function applyA11ySemantics(root) {
     }
     const isCheckbox = el.matches(CHECKBOX_SELECTOR);
     if (isCheckbox) el.setAttribute('aria-checked', el.classList.contains('on') ? 'true' : 'false');
+    if (el.matches(CHOICE_SELECTOR)) {
+      el.setAttribute('aria-pressed', el.classList.contains('on') || el.classList.contains('sel') ? 'true' : 'false');
+    }
     // A real <button> already has all of this; adding role/tabindex to one is
     // noise at best and wrong at worst.
     if (el.tagName === 'BUTTON') continue;
@@ -524,7 +530,7 @@ function applyA11ySemantics(root) {
 // `.field-group` holding a `.field-label` div next to its input, which looks
 // right and says nothing to a screen reader. Rather than restructure the
 // markup, point each input at the label text that is already there.
-const LABELLABLE_SELECTOR = 'input:not([type=hidden]), select, textarea, .checkbox';
+const LABELLABLE_SELECTOR = 'input:not([type=hidden]), select, textarea, .checkbox, .toggle';
 
 function applyInputLabels(root) {
   const scope = root && root.nodeType === 1 ? root : document;
@@ -537,8 +543,10 @@ function applyInputLabels(root) {
     if (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby')) continue;
     if (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) continue;
 
-    const label = el.closest('.field-group, .field-row, .input-row, .check-row')
-      ?.querySelector('.field-label, .field-title, .check-title');
+    // A switch sits next to its title in a field row, a toggle row, or a
+    // notification row.
+    const label = el.closest('.field-group, .field-row, .input-row, .check-row, .toggle-row, .notif-row')
+      ?.querySelector('.field-label, .field-title, .check-title, .toggle-row-title');
     if (label) {
       if (!label.id) label.id = `lbl-${Math.random().toString(36).slice(2, 9)}`;
       el.setAttribute('aria-labelledby', label.id);

@@ -76,6 +76,26 @@ for (const [name, tag, className] of [
     checked: el.getAttribute('aria-checked'), clicks: el.clicks, left_to_browser: scrolls };
 }
 
+// Which button of a row is chosen, for each class: marked `.on`, marked `.sel`, not marked.
+out.pressed = Object.fromEntries(out.interactive.map((selector) => [selector, ['on', 'sel', ''].map((mark) => {
+  const el = new Element('DIV', `${selector.slice(1)} ${mark}`);
+  run('applyA11ySemantics')(el);
+  return el.getAttribute('aria-pressed');
+})]));
+
+// A switch is named by the title in the row around it.
+out.switches = {};
+for (const [row, title] of [['field-row', 'field-title'], ['toggle-row', 'toggle-row-title'], ['notif-row', 'field-title'], ['row', 'p-name']]) {
+  const el = new Element('DIV', 'toggle');
+  const label = new Element('DIV', title);
+  const around = new Element('DIV', row);
+  around.querySelector = (selector) => (label.matches(selector) ? label : null);
+  el.closest = (selector) => (around.matches(selector) ? around : null);
+  run('applyInputLabels')(el);
+  const name = el.getAttribute('aria-labelledby');
+  out.switches[row] = name && name === label.id ? title : name;
+}
+
 // A redraw: the new markup has to carry the semantics before it is morphed in.
 const switchInRow = new Element('DIV', 'toggle off');
 document.createElement = () => ({ content: { childNodes: [], querySelectorAll: () => [switchInRow] } });

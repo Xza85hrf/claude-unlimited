@@ -48,6 +48,23 @@ def test_a_control_takes_the_focus_and_answers_to_enter_and_space(keyboard):
                                   "left_to_browser": [True, True]}
 
 
+def test_a_screen_reader_is_told_which_button_of_a_row_is_chosen(keyboard):
+    """Every control the stylesheet draws differently as `.on` or `.sel`."""
+    css = (STATIC / "index.html").read_text(encoding="utf-8")
+    marked = {name for name in keyboard["interactive"] if re.search(re.escape(name) + r"\.(on|sel)\b", css)}
+    marked -= {".checkbox", ".select-pop-item"}   # these say aria-checked and aria-selected
+    assert {".seg-btn", ".seg2-item", ".filter-chip", ".type-card"} < marked
+    assert {name: said for name, said in keyboard["pressed"].items() if said != [None] * 3} == {
+        name: ["true", "true", "false"] for name in marked}
+
+
+def test_a_switch_is_named_by_the_title_beside_it(keyboard):
+    assert keyboard["switches"] == {
+        "field-row": "field-title", "toggle-row": "toggle-row-title", "notif-row": "field-title",
+        "row": None,   # a profile's row has no such title, and a made-up name would be worse than none
+    }
+
+
 def test_a_redrawn_row_keeps_its_switch_in_the_tab_order(keyboard):
     assert keyboard["redrawn"] == ["switch", "0", "false"]
 
