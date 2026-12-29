@@ -37,8 +37,6 @@ import threading
 import time
 import traceback
 
-if platform.system() != "Windows":
-    import resource  # POSIX-only stdlib module, absent on Windows
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -254,7 +252,9 @@ class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
     ]
 
 
-def _memory_mb() -> float:
+def _memory_mb() -> Optional[float]:
+    """What the daemon holds now, not its peak: a peak reads like a leak. None
+    where it cannot be read."""
     if platform.system() == "Windows":
         # UNVERIFIED on a real Windows machine, like the other Windows
         # backends. GetProcessMemoryInfo is the documented, dependency-free
@@ -265,10 +265,17 @@ def _memory_mb() -> float:
         ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
         return round(counters.WorkingSetSize / (1024 * 1024), 1)
 
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    # macOS reports ru_maxrss in bytes, Linux in KB, per getrusage(2).
-    divisor = 1024 * 1024 if platform.system() == "Darwin" else 1024
-    return round(usage.ru_maxrss / divisor, 1)
+    try:
+        if platform.system() == "Darwin":
+            # UNVERIFIED on a real Mac. No /proc there.
+            rss_kb = subprocess.run(["ps", "-o", "rss=", "-p", str(os.getpid())],
+                                    capture_output=True, text=True, timeout=2).stdout
+        else:
+            status = Path("/proc/self/status").read_text(encoding="utf-8")
+            rss_kb = status.split("VmRSS:")[1].split()[0]
+        return round(int(rss_kb) / 1024, 1)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
 
 
 def _process_stats() -> dict:

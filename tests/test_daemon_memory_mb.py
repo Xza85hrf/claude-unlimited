@@ -7,36 +7,35 @@ this way on a real Windows box.
 """
 
 import ctypes
-import os
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import claude_unlimited.daemon as daemon
 
-# `resource` is POSIX-only and daemon.py imports it conditionally, so on
-# Windows `daemon.resource` does not exist at all and these two fail at the
-# monkeypatch rather than on an assertion. They are testing POSIX byte math;
-# skipping is the honest result, and it keeps the Windows run's failures
-# meaningful. The Windows case below fakes windll and runs everywhere.
-posix_only = pytest.mark.skipif(os.name == "nt",
-                                reason="POSIX-only: daemon.resource is not imported on Windows")
 
-
-@posix_only
-def test_memory_mb_darwin_divides_by_bytes_per_mb(monkeypatch):
+def test_memory_mb_darwin_reads_kb_from_ps(monkeypatch):
     monkeypatch.setattr(daemon.platform, "system", lambda: "Darwin")
-    fake_usage = MagicMock(ru_maxrss=200 * 1024 * 1024)  # macOS: bytes
-    monkeypatch.setattr(daemon.resource, "getrusage", lambda who: fake_usage)
+    monkeypatch.setattr(daemon.subprocess, "run", lambda argv, **kw: MagicMock(stdout=" 204800\n"))
     assert daemon._memory_mb() == 200.0
 
 
-@posix_only
-def test_memory_mb_linux_divides_by_kb_per_mb(monkeypatch):
+def test_memory_mb_linux_reads_what_is_held_now_not_the_peak(monkeypatch):
     monkeypatch.setattr(daemon.platform, "system", lambda: "Linux")
-    fake_usage = MagicMock(ru_maxrss=200 * 1024)  # Linux: KB
-    monkeypatch.setattr(daemon.resource, "getrusage", lambda who: fake_usage)
+    monkeypatch.setattr(daemon.Path, "read_text",
+                        lambda self, **kw: "Name:\tpython\nVmHWM:\t  614400 kB\nVmRSS:\t  204800 kB\n")
     assert daemon._memory_mb() == 200.0
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_memory_mb_is_none_where_it_cannot_be_read(monkeypatch, system):
+    def missing(*args, **kw):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(daemon.platform, "system", lambda: system)
+    monkeypatch.setattr(daemon.subprocess, "run", missing)
+    monkeypatch.setattr(daemon.Path, "read_text", missing)
+    assert daemon._memory_mb() is None
 
 
 def test_memory_mb_windows_reads_working_set_via_ctypes(monkeypatch):
