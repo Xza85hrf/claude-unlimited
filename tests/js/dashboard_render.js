@@ -393,6 +393,9 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     delete responses[url('1m')];
     await show('1d');
     got.refresh_failed = seen();
+    responses[url('1d')] = { json: async () => ({ error: 'store_unreadable', message: 'The usage store cannot be read.' }) };
+    await show('1d');
+    got.store_unreadable = seen();
     await show('1m');
     got.switch_failed = seen();
   }
@@ -415,6 +418,7 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   const { fetch } = sandbox;
   sandbox.fetch = async (url, opts) => (responses[url]?.json
     ? { ok: false, status: 502, json: responses[url].json } : fetch(url, opts));
+  run('for (const id in _listShows) delete _listShows[id]');   // steps above have read some of them
   out.lists = {};
   for (const [id, load, url, answer] of [
     ['profiles', 'loadProfiles()', '/api/profiles', { profiles: [codex] }],

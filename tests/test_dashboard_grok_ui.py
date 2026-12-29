@@ -215,6 +215,7 @@ def test_usage_figures_belong_to_the_chosen_period(rendered, page):
     assert "$7.00" in seen["late"]["text"] and "999" not in seen["late"]["text"]
     assert seen["late"]["busy"] == "false"
     assert "$7.00" in seen["refresh_failed"]["text"]   # one failed refresh takes nothing away
+    assert seen["store_unreadable"]["text"] == "The usage store cannot be read."   # that one lasts, so it is said
     assert "Usage could not be loaded." in seen["switch_failed"]["text"]
     assert "$7.00" not in seen["switch_failed"]["text"] and seen["switch_failed"]["busy"] == "false"
 
