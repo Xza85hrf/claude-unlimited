@@ -172,6 +172,42 @@ def test_only_a_model_of_the_provider_is_replaced_on_the_users_own_server(monkey
     assert (len(conns), result.status) == (tries, 404 if tries == 1 else 200)
 
 
+@pytest.mark.parametrize("kind, model, status, body", [
+    ("gemini", "gemini-3.8-flash", 404, {"error": {"code": 404, "status": "NOT_FOUND", "message":
+        "models/gemini-3.8-flash is not found for API version v1beta, or is not supported for generateContent."}}),
+    ("grok", "grok-4.5", 404, {"code": "not-found", "error":
+        "The model grok-4.5 does not exist or your team does not have access to it."}),
+    ("codex", "gpt-6.1-sol", 400, {"error": {"message": "The model gpt-6.1-sol has been retired."}}),
+    ("codex", "some-vendor/big-v12.5:free", 404, {"error": {"message":
+        "The model `some-vendor/big-v12.5:free` is no longer served."}}),
+])
+def test_a_refused_model_with_a_dot_in_its_name_falls_back(monkeypatch, kind, model, status, body):
+    conns = _install_fake_connections(monkeypatch, [FakeHTTPResponse(status, {}, json.dumps(body).encode()), _ok()])
+    profile = _subscription_profile(kind=kind, auth_mode="api_key", codex_model=model)
+
+    result = run(profile, _cred(), b'{"messages": [{"role": "user", "content": "hi"}]}')
+    list(result.body_chunks)
+
+    assert (result.status, len(conns)) == (200, 2)
+
+
+@pytest.mark.parametrize("message", [
+    "Bad request for model grok-4.5. The field 'x' is not supported.",
+    "Bad request for model grok-4. 2 fields are not supported.",
+    "This model takes a temperature of up to 1.0; 1.5 is invalid.",
+    "This model takes a top_k of up to 64.0; 65.5 is invalid.",
+    "This model takes a presence_penalty of at least -2.0; -3 is invalid.",
+    "This model takes no text.verbosity; 'low' is invalid.",
+])
+def test_another_fault_mentioned_with_the_word_model_is_no_refused_model(monkeypatch, message):
+    body = json.dumps({"error": {"message": message, "type": "invalid_request_error"}}).encode()
+    conns = _install_fake_connections(monkeypatch, [FakeHTTPResponse(400, {}, body)])
+
+    result = run(_subscription_profile(kind="grok", auth_mode="api_key"), _cred(), b'{"messages": []}')
+
+    assert (result.status, len(conns)) == (400, 1)
+
+
 def test_a_working_substitution_is_reused_on_the_next_request(monkeypatch):
     conns = _install_fake_connections(monkeypatch, [
         _model_error("The model `gpt-6.1-sol` does not exist."), _ok(), _ok(),
