@@ -395,6 +395,29 @@ def test_run_translates_a_full_sse_stream_to_anthropic_shaped_chunks(monkeypatch
     assert b"message_stop" in combined
 
 
+@pytest.mark.parametrize("kind,auth_mode", [("codex", "chatgpt_subscription"), ("grok", "grok_subscription")])
+def test_run_applies_requested_stop_sequences_to_the_response(monkeypatch, kind, auth_mode):
+    events = [
+        {"type": "response.created"},
+        {"type": "response.output_item.added", "item": {"type": "message"}},
+        {"type": "response.output_text.delta", "delta": "answer<end>more"},
+        {"type": "response.completed"},
+    ]
+    _install_fake_connection(monkeypatch, FakeHTTPResponse(200, {}, _sse_body(events)))
+    profile = _subscription_profile(kind=kind, auth_mode=auth_mode, name="Profile")
+    body = json.dumps({"messages": [{"role": "user", "content": "hi"}],
+                       "stop_sequences": ["", 42, "<end>"]}).encode()
+    result = run(profile, _cred(), body)
+
+    combined = b"".join(result.body_chunks)
+    assert result.status == 200
+    assert b'"text": "answer"' in combined
+    assert b'"stop_reason": "stop_sequence", "stop_sequence": "<end>"' in combined
+    assert b"more" not in combined
+    sent = json.loads(FakeHTTPSConnection.last_instance.requests[0]["body"])
+    assert "stop_sequences" not in sent and "stop" not in sent
+
+
 def test_run_returns_error_status_without_attempting_sse_parse(monkeypatch):
     error_body = json.dumps({"error": {"message": "invalid token"}}).encode()
     _install_fake_connection(monkeypatch, FakeHTTPResponse(401, {}, error_body))

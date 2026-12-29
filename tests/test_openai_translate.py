@@ -461,6 +461,54 @@ def _message(events: list[dict]) -> dict:
     return openai_translate.assemble_message_from_sse(f"data: {json.dumps(e)}\n\n".encode() for e in events)
 
 
+def test_stop_sequence_split_between_deltas_is_held_back():
+    translator = ResponseTranslator(stop_sequences=["<end>"])
+    start = list(translator.feed({"type": "response.created"}))
+    start += translator.feed({"type": "response.output_item.added", "output_index": 0,
+                              "item": {"type": "message"}})
+    first = list(translator.feed({"type": "response.output_text.delta", "delta": "answer<en"}))
+    assert _events(first)[-1]["delta"]["text"] == "answer"
+    assert list(translator.feed(_call(1, "lookup"))) == []
+    assert list(translator.feed(_arguments(1, '{}'))) == []
+    last = list(translator.feed({"type": "response.output_text.delta", "delta": "d> more"}))
+    assert [e["type"] for e in _events(last)] == ["content_block_stop"]
+    assert list(translator.feed(_call(2, "lookup"))) == []
+    last += translator.feed({"type": "response.completed", "response": {"usage": {"output_tokens": 9}}})
+    message = _message(_events(start + first + last))
+    assert message["content"] == [{"type": "text", "text": "answer"}]
+    assert message["stop_reason"] == "stop_sequence"
+    assert message["stop_sequence"] == "<end>"
+    assert message["usage"]["output_tokens"] == 9
+    assert _events(last)[-1]["type"] == "message_stop"
+
+
+@pytest.mark.parametrize("item_done", [False, True])
+def test_partial_stop_sequence_is_flushed_at_the_end_of_the_block(item_done):
+    translator = ResponseTranslator(stop_sequences=["<end>"])
+    out = list(translator.feed({"type": "response.created"}))
+    out += translator.feed({"type": "response.output_item.added", "item": {"type": "message"}})
+    out += translator.feed({"type": "response.output_text.delta", "delta": "answer<en"})
+    if item_done:
+        out += translator.feed({"type": "response.output_item.done", "item": {"type": "message"}})
+    out += translator.feed({"type": "response.completed"})
+    message = _message(_events(out))
+    assert message["content"] == [{"type": "text", "text": "answer<en"}]
+    assert message["stop_reason"] == "end_turn"
+    assert message["stop_sequence"] is None
+
+
+def test_stop_at_start_of_text_on_finished_item_needs_no_content_block():
+    translator = ResponseTranslator(stop_sequences=["<later>", "<first>"])
+    out = list(translator.feed({"type": "response.created"}))
+    out += translator.feed({"type": "response.output_item.done", "item": {
+        "type": "message", "content": [{"type": "output_text", "text": "<first>more<later>"}],
+    }})
+    out += translator.finish()
+    events = _events(out)
+    assert [e["type"] for e in events] == ["message_start", "message_delta", "message_stop"]
+    assert events[1]["delta"] == {"stop_reason": "stop_sequence", "stop_sequence": "<first>"}
+
+
 def test_parallel_tool_calls_that_arrive_mixed_are_kept_apart():
     """Both calls' arguments went to the call opened last: the first ran with
     {}, the second with two JSON objects run together."""
