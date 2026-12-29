@@ -369,6 +369,7 @@
   "panel.usage.range_caption_1y": "Último año · todos los perfiles combinados",
   "toast.session_refreshing": "Recargando el Dashboard…",
   "toast.session_refreshing_sub": "El daemon se reinició desde que se cargó esta página — reconectando ahora.",
+  "error.unreadable_answer": "No se pudo leer la respuesta del daemon (HTTP {status}).",
   "nav.help": "Ayuda",
   "rail.support": "Apoyar este proyecto",
   "support.label": "Apoyar",

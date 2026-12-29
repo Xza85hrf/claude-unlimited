@@ -43,6 +43,35 @@ def test_the_table_shows_a_gemini_key_its_token_limit_like_an_api_key(rendered):
     assert cells["gemini_unset"] and "%" not in cells["gemini_unset"]
 
 
+PROFILES, ACTIVITY = "Could not load profiles: ", "Could not load activity: "
+
+
+@pytest.mark.parametrize("name, prefix", [("profiles", PROFILES), ("profilesTableBody", PROFILES), ("projectUsageList", ""),
+                                          ("activityPreview", ACTIVITY), ("activityList", ACTIVITY)])
+def test_a_list_keeps_its_rows_when_a_refresh_fails(rendered, name, prefix):
+    seen = rendered["lists"][name]
+    assert seen["never_read"] == {"rows": prefix + "offline", "above": None}
+    assert "Codex A" in seen["read"]["rows"] and seen["read"]["above"] is None
+    assert seen["left"] == seen["read"]   # the page was left while it waited: no failure
+    assert seen["failed"] == {"rows": seen["read"]["rows"], "above": prefix + "offline"}
+    assert seen["unreadable"]["above"] == prefix + "The daemon's answer could not be read (HTTP 502)."
+    assert seen["read_again"] == seen["read"]
+
+
+def test_rows_of_another_filter_are_not_kept_when_it_cannot_be_read(rendered):
+    assert len(rendered["other_rows"]) == 3
+    for seen in rendered["other_rows"].values():
+        assert seen == {"rows": PROFILES + "offline", "above": None}
+    seen, error = rendered["activity"], ACTIVITY + "offline"
+    assert seen["failed"] == {**seen["older"], "above": error} and seen["older"]["older_button"] == "block"
+    assert seen["other_filter"] == seen["filter_taken_back"] == {"rows": error, "above": None, "older_button": "none"}
+
+
+def test_an_unreadable_answer_is_told_in_every_language():
+    texts = [json.loads(p.read_text(encoding="utf-8"))["error.unreadable_answer"] for p in (PKG / "locales").glob("*.json")]
+    assert len(set(texts)) == len(texts) and all("{status}" in text for text in texts)
+
+
 def test_a_grok_card_with_no_tier_yet_says_grok(rendered):
     assert rendered["grok_badge_no_plan"] == "Grok"
 

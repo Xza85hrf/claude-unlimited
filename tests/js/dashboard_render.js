@@ -245,5 +245,58 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   await run('delete _lastLiveHtml.statsBody; loadStats()');
   out.stats_unpriced = text(run('_lastLiveHtml.statsBody'));
 
+  // Each list of the live views: never read, read, refreshes that end badly, one that works again.
+  sandbox.setLiveHtml = (el, html) => { if (el) run('_lastLiveHtml')[el.id] = html; };
+  sandbox.loadStatus = async () => {};
+  const show = (el) => ({ rows: text(run('_lastLiveHtml')[el.id] || ''), above: el.dataset.refreshError ?? null });
+  const event = (id, words) => ({ id, timestamp: `2026-12-26T0${id}:00:00Z`, category: 'session', text: words });
+  const unreadable = { json: async () => JSON.parse('<html>') };   // the page of a proxy in between
+  const left = { json: async () => { throw Object.assign(new Error('left'), { name: 'AbortError' }); } };
+  const { fetch } = sandbox;
+  sandbox.fetch = async (url, opts) => (responses[url]?.json
+    ? { ok: false, status: 502, json: responses[url].json } : fetch(url, opts));
+  out.lists = {};
+  for (const [id, load, url, answer] of [
+    ['profiles', 'loadProfiles()', '/api/profiles', { profiles: [codex] }],
+    ['profilesTableBody', 'loadProfilesTable()', '/api/profiles', { profiles: [codex] }],
+    ['activityPreview', 'loadActivityPreview()', '/api/activity?limit=8', { events: [event(1, 'Codex A opened')] }],
+    ['projectUsageList', 'loadProjectUsage()', '/api/usage/projects', { projects: [{ project_id: 'p', display_name: 'Codex A', percent: 100 }] }],
+    ['activityList', 'loadActivity()', '/api/activity?limit=200', { events: [event(1, 'Codex A opened')] }],
+  ]) {
+    const el = document.getElementById(id);
+    out.lists[id] = {};
+    for (const [step, given] of [['never_read', undefined], ['read', answer], ['left', left],
+      ['failed', undefined], ['unreadable', unreadable], ['read_again', answer]]) {
+      responses[url] = given;
+      await run(load);
+      out.lists[id][step] = show(el);
+    }
+  }
+  // Rows of another filter are not the last known ones of this filter.
+  out.other_rows = {};
+  for (const change of [`_profileSearch = 'work'`, `_profileStatusFilter = 'enabled'`, `_profileSort = 'name'`]) {
+    responses['/api/profiles'] = { profiles: [codex] };
+    await run('loadProfilesTable()');
+    delete responses['/api/profiles'];
+    run(change);
+    await run('loadProfilesTable()');
+    out.other_rows[change] = show(els.profilesTableBody);
+  }
+  const page = { events: Array.from({ length: 200 }, () => event(1, 'Codex A opened')) };
+  const activity = async (step) => {
+    await run(`loadActivity(${step === 'older' ? '{}, true' : ''})`);
+    out.activity[step] = { ...show(els.activityList), older_button: els.activityOlderBtn.style.display };
+  };
+  out.activity = {};
+  Object.assign(responses, { '/api/activity?limit=200': page, '/api/activity?limit=200&before=1': page });
+  await activity('first');
+  await activity('older');
+  delete responses['/api/activity?limit=200'];
+  await activity('failed');
+  run(`_activityFilter = 'error'`);
+  await activity('other_filter');
+  run('_activityFilter = null');
+  await activity('filter_taken_back');
+
   console.log(JSON.stringify(out, null, 2));
 })().catch((e) => { console.error(e); process.exit(1); });
