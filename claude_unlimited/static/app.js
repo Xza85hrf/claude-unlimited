@@ -148,6 +148,11 @@ function setLiveHtml(el, html, onRendered) {
 // ---- i18n ----
 
 let _strings = {};
+// "5m ago" in the dashboard's language. The browser knows these words, so they
+// are not in the locale files. The narrow form is the English one: in Romanian
+// it is "-5 m".
+const relativeTimeFormat = (code) => new Intl.RelativeTimeFormat(code, { style: code === 'en' ? 'narrow' : 'short' });
+let _relativeTime = relativeTimeFormat('en');
 
 function t(key) {
   return _strings[key] || key;
@@ -197,6 +202,7 @@ async function loadLocales() {
 async function setLanguage(code, { persist } = { persist: true }) {
   const { strings } = await api(`/api/locales/${encodeURIComponent(code)}`);
   _strings = strings;
+  _relativeTime = relativeTimeFormat(code);
   applyTranslations();
   renderNotifList();
   const updateModeSelect = document.getElementById('updateModeSelect');
@@ -308,17 +314,17 @@ function formatPastRelative(isoString) {
   const diffSeconds = Math.max(0, (Date.now() - then) / 1000);
   if (diffSeconds < 60) return t('activity.moments_ago');
   const minutes = Math.floor(diffSeconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60) return _relativeTime.format(-minutes, 'minute');
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
+  if (hours < 24) return _relativeTime.format(-hours, 'hour');
   const days = Math.floor(hours / 24);
-  if (days < 7) return `${days}d ago`;
+  if (days < 7) return _relativeTime.format(-days, 'day');
   const weeks = Math.floor(days / 7);
-  if (weeks < 5) return `${weeks}w ago`;
+  if (weeks < 5) return _relativeTime.format(-weeks, 'week');
   const months = Math.floor(days / 30);
-  if (months < 12) return `${months}mo ago`;
+  if (months < 12) return _relativeTime.format(-months, 'month');
   const years = Math.floor(days / 365);
-  return `${years}y ago`;
+  return _relativeTime.format(-years, 'year');
 }
 
 function formatFutureRelative(isoString) {
@@ -806,7 +812,7 @@ async function checkConnection() {
       ? t('banner.restarting') : t('banner.connection_lost');
     if (sub) sub.textContent = _restartExpected
       ? t('banner.restarting_sub')
-      : `${window.location.host} isn't responding — showing the last known state`;
+      : t('banner.connection_lost_sub').replace('{host}', window.location.host);
     // Poll hard while down: the daemon is typically back within a second, and
     // waiting out the idle interval left the Dashboard looking dead for up to
     // 20s after it had already recovered.
@@ -4079,11 +4085,12 @@ async function importCurrentLogin() {
   const statusEl = document.getElementById('importStatus');
   statusEl.style.display = '';
   statusEl.className = 'import-status';
-  statusEl.textContent = 'Looking for a Claude Code login on this machine…';
+  statusEl.textContent = t('modal.add_profile.import_looking');
   try {
     const result = await api('/api/import-claude-code', { method: 'POST', body: '{}' });
     statusEl.className = 'import-status ok';
-    statusEl.textContent = `Imported ${result.account.email || result.profile.name}${result.account.org_name ? ' · ' + result.account.org_name : ''}.`;
+    const account = [result.account.email || result.profile.name, result.account.org_name].filter(Boolean).join(' · ');
+    statusEl.textContent = t('modal.add_profile.import_done').replace('{account}', () => account);
     await loadProfiles();
     await loadProfilesTable();
     setTimeout(closeModal, 900);
@@ -4200,10 +4207,10 @@ function selectImportFile(file) {
 function readImportFile() {
   return new Promise((resolve, reject) => {
     const input = document.getElementById('imp_file');
-    if (!input.files.length) { reject(new Error('Choose a bundle file first.')); return; }
+    if (!input.files.length) { reject(new Error(t('modal.import.no_file'))); return; }
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error('Could not read the file.'));
+    reader.onerror = () => reject(new Error(t('modal.import.unreadable_file')));
     reader.readAsText(input.files[0]);
   });
 }
@@ -4230,13 +4237,15 @@ async function previewImport() {
     const bodyEl = document.getElementById('imp_preview_body');
     const lines = [];
     if (result.profiles.length) {
-      lines.push(`<div><strong>${result.profiles.length}</strong> profile(s): ${result.profiles.map((p) => esc(p.name)).join(', ')}</div>`);
+      const names = result.profiles.map((p) => esc(p.name)).join(', ');
+      lines.push(esc(t('modal.import.has_profiles'))
+        .replace('{n}', `<strong>${result.profiles.length}</strong>`).replace('{names}', () => names));
     } else {
-      lines.push('<div>No profiles in this bundle.</div>');
+      lines.push(esc(t('modal.import.no_profiles')));
     }
-    lines.push(`<div>${result.settings_included ? 'Includes settings.' : 'No settings in this bundle.'}</div>`);
-    if (result.activity_count) lines.push(`<div>${result.activity_count} activity event(s) (not importable — a machine's own history is its own).</div>`);
-    bodyEl.innerHTML = lines.join('');
+    lines.push(esc(t(result.settings_included ? 'modal.import.has_settings' : 'modal.import.no_settings')));
+    if (result.activity_count) lines.push(esc(t('modal.import.has_activity')).replace('{n}', result.activity_count));
+    bodyEl.innerHTML = lines.map((line) => `<div>${line}</div>`).join('');
 
     document.getElementById('imp_profiles_wrap').style.display = result.profiles.length ? '' : 'none';
     document.getElementById('imp_conflict_wrap').style.display = result.profiles.length ? '' : 'none';

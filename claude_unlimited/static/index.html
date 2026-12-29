@@ -388,8 +388,8 @@
   }
   .activity-time:hover .activity-time-tip { opacity: 1; }
   /* Fixed-width so every row's text starts at the same x; a ragged left edge
-     makes a dense log hard to scan. */
-  .activity-time { flex-shrink: 0; width: 62px; }
+     makes a dense log hard to scan. Wide enough for "vor 11 Monaten". */
+  .activity-time { flex-shrink: 0; width: 14ch; }
   .activity-text { font-size: var(--fs-body); color: var(--text); line-height: 1.4;
                     min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .activity-meta { font-size: var(--fs-micro); color: var(--text-faint); margin-left: 4px; }

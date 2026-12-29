@@ -245,5 +245,37 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   await run('delete _lastLiveHtml.statsBody; loadStats()');
   out.stats_unpriced = text(run('_lastLiveHtml.statsBody'));
 
+  // Texts that app.js puts together itself, in each language.
+  sandbox.window.location.host = 'cu.test:4317';
+  sandbox.loadProfiles = sandbox.loadProfilesTable = async () => {};
+  const ago = (seconds) => run(`formatPastRelative('${new Date(Date.now() - seconds * 1000).toISOString()}')`);
+  out.texts = {};
+  for (const code of ['en', 'de', 'es', 'ro']) {
+    responses = { [`/api/locales/${code}`]: { strings: JSON.parse(fs.readFileSync(path.join(root, 'locales', `${code}.json`), 'utf8')) } };
+    await run(`setLanguage('${code}', { persist: false })`);
+    const said = out.texts[code] = { times: [300, 3 * 3600, 2 * 86400, 15 * 86400, 40 * 86400, 400 * 86400].map(ago) };
+    await run('checkConnection()');   // /health is not among the answers
+    said.banner = els.connectionBannerSub.textContent;
+    responses['/api/import-claude-code'] = { account: { email: 'a@example.com', org_name: 'Org $&' }, profile: { name: 'A' } };
+    const importing = run('importCurrentLogin()');
+    said.looking = els.importStatus.textContent;
+    await importing;
+    said.imported = els.importStatus.textContent;
+    els.imp_file.files = [];
+    await run('previewImport()');
+    said.no_file = els.imp_error.textContent;
+    els.imp_file.files = ['bundle'];
+    sandbox.FileReader = class { readAsText() { this.onerror(); } };
+    await run('previewImport()');
+    said.unreadable = els.imp_error.textContent;
+    sandbox.FileReader = class { readAsText() { this.result = '{}'; this.onload(); } };
+    responses['/api/import/preview'] = { profiles: [{ name: 'A & B' }, { name: '{n} $&' }], settings_included: true, activity_count: 2 };
+    await run('previewImport()');
+    said.preview = els.imp_preview_body.innerHTML;
+    responses['/api/import/preview'] = { profiles: [], settings_included: false, activity_count: 0 };
+    await run('previewImport()');
+    said.preview_empty = els.imp_preview_body.innerHTML;
+  }
+
   console.log(JSON.stringify(out, null, 2));
 })().catch((e) => { console.error(e); process.exit(1); });
