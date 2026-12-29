@@ -103,7 +103,7 @@ class ProfileRuntime:
     credential_seen: Optional[str] = None  # last config.Profile.credential_updated_at this runtime reacted to; see gateway.py's _sync_snapshot
     # Consecutive ShortRateLimit/ProviderUnavailable observations carrying no
     # retry_after_seconds, driving _cooldown_deadline's escalation. Reset to
-    # 0 by a successful UsageSnapshot, or by an observation that does carry a
+    # 0 by any successful answer, or by an observation that does carry a
     # retry_after_seconds.
     consecutive_unretryable_failures: int = 0
     budget_unavailable: bool = False
@@ -413,8 +413,10 @@ def _apply(p: ProfileRuntime, observation: Observation, now: datetime) -> Profil
     if isinstance(observation, AuthInvalid):
         return _replace(p, state=ProfileState.AUTH_INVALID)
 
-    if isinstance(observation, Unknown):
-        return p
+    if isinstance(observation, Unknown) and 200 <= observation.status_code < 300:
+        # Served, by a Profile that reports no usage (an API key): a success
+        # too, or one failure a day would add up to the longest cooldown.
+        return _replace(p, consecutive_unretryable_failures=0)
 
     return p
 

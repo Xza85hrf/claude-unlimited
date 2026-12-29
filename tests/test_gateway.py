@@ -420,6 +420,18 @@ def test_an_overload_is_one_activity_line_until_the_interval_passes(pool_env, mo
     assert len(recorded) == 2
 
 
+@pytest.mark.parametrize("path, streak", [("/v1/messages", 1), ("/v1/messages/count_tokens", 2)])
+def test_only_an_answered_message_ends_the_backoff_of_an_api_key(pool_env, path, streak):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True)]))
+    answers = iter([503, 200, 503])
+    gw = Gateway(transport=lambda req: fake_response(next(answers)))
+    for asked in ("/v1/messages", path, "/v1/messages"):
+        gw._runtime = {pid: gateway_module.replace(rt, state=ProfileState.ELIGIBLE, cooldown_until=None)
+                       for pid, rt in gw._runtime.items()}   # the cooldown has run out
+        gw.handle("POST", asked, {}, b"{}")
+    assert gw.runtime_snapshot()["a"].consecutive_unretryable_failures == streak
+
+
 def test_rotates_transparently_on_quota_exhausted_without_client_seeing_it(pool_env):
     save_pool(Pool(profiles=[
         Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True),
