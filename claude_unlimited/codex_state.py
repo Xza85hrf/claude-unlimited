@@ -21,7 +21,8 @@ This module is that memory, keyed by Claude Code's own conversation identity
 (session id + agent id, from project_attribution). In memory only and bounded:
 a daemon restart costs one uncached request per conversation, never an error.
 Reasoning is only ever replayed to the SAME account and model that produced
-it — encrypted reasoning is not portable across either.
+it — encrypted reasoning is not portable across either. Found by the text it
+preceded, it also stays in the conversation that produced it.
 
 Reference: openai/codex `codex-rs/core/src/client.rs` (build_responses_request,
 prompt_cache_key, ModelClientSession.turn_state) and
@@ -183,9 +184,17 @@ def anchor_for_call(call_id: str) -> str:
     return "call:" + call_id
 
 
-def remember_reasoning(profile_id: str, model: str, anchors: list[str], items: list[dict]) -> None:
+def _reasoning_key(profile_id: str, model: str, anchor: str, conversation: Optional[tuple]) -> tuple:
+    """A call id is unique, a text is not: two conversations can both end a
+    turn with "Done.", so a text counts only within its own."""
+    return (profile_id, model, anchor, conversation if anchor.startswith("text:") else None)
+
+
+def remember_reasoning(profile_id: str, model: str, anchors: list[str], items: list[dict],
+                       conversation: Optional[tuple] = None) -> None:
     """Keep one model turn's reasoning items, reachable from each anchor of
-    the output they preceded (its tool call ids, or its text)."""
+    the output they preceded (its tool call ids, or its text). `conversation`
+    is (session id, agent id), None for a client that names none."""
     global _reasoning_bytes
     items = [i for i in items if isinstance(i, dict) and i.get("encrypted_content")]
     if not items or not anchors:
@@ -194,7 +203,7 @@ def remember_reasoning(profile_id: str, model: str, anchors: list[str], items: l
     now = time.monotonic()
     with _lock:
         for anchor in anchors:
-            key = (profile_id, model, anchor)
+            key = _reasoning_key(profile_id, model, anchor, conversation)
             old = _reasoning.pop(key, None)
             if old:
                 _reasoning_bytes -= old[2]
@@ -205,14 +214,15 @@ def remember_reasoning(profile_id: str, model: str, anchors: list[str], items: l
             _reasoning_bytes -= dropped
 
 
-def reasoning_for(profile_id: str, model: str, anchors: list[str]) -> list[dict]:
+def reasoning_for(profile_id: str, model: str, anchors: list[str],
+                  conversation: Optional[tuple] = None) -> list[dict]:
     """The reasoning items that preceded an assistant message, found through
     any of its anchors; empty when unknown, expired, or from another account
-    or model."""
+    or model, or by its text from another conversation."""
     now = time.monotonic()
     with _lock:
         for anchor in anchors:
-            entry = _reasoning.get((profile_id, model, anchor))
+            entry = _reasoning.get(_reasoning_key(profile_id, model, anchor, conversation))
             if entry is None:
                 continue
             stamp, items, _ = entry

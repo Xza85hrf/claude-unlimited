@@ -575,6 +575,8 @@ def run(profile: Profile, stored_credential: str, body: bytes,
         # uncached on a fan-out of small, same-system requests.
         ids = codex_state.identity_from_prompt(
             target.model, openai_translate._extract_system_text(anthropic_body.get("system")))
+    conversation = ((context.claude_session_id, context.agent_id)
+                    if context and context.claude_session_id else None)
     turn = user_turn_index(anthropic_body)
     turn_token = (codex_state.turn_state(context.claude_session_id, context.agent_id, turn)
                   if ids and context else None)
@@ -593,7 +595,7 @@ def run(profile: Profile, stored_credential: str, body: bytes,
             effort = _EFFORT_SUBSTITUTIONS.get((parts.hostname, model, target.reasoning_effort),
                                                target.reasoning_effort)
         attempt_target = replace(target, model=model, reasoning_effort=effort)
-        lookup = ((lambda anchors, m=model: codex_state.reasoning_for(profile.id, m, anchors))
+        lookup = ((lambda anchors, m=model: codex_state.reasoning_for(profile.id, m, anchors, conversation))
                   if replay_reasoning else None)
         provider_body = fmt.to_provider(
             anthropic_body, attempt_target, reasoning_lookup=lookup,
@@ -779,7 +781,7 @@ def run(profile: Profile, stored_credential: str, body: bytes,
             # reasoning would precede output Claude Code never kept.
             if terminal_event_seen and served_model and getattr(translator, "reasoning_items", None):
                 codex_state.remember_reasoning(profile.id, served_model, translator.anchors(),
-                                               translator.reasoning_items)
+                                               translator.reasoning_items, conversation)
 
     return OpenAIBridgeResult(status=200, headers=response_headers, body_chunks=_translated_chunks())
 

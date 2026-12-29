@@ -181,6 +181,62 @@ def test_a_tool_loop_sends_stable_ids_the_turn_token_and_the_previous_reasoning(
     assert sent2["input"][1]["encrypted_content"] == RS["encrypted_content"]
 
 
+def _text_answer(reasoning, text="Done."):
+    return FakeHTTPResponse(200, {}, _sse_body([
+        {"type": "response.created", "response": {"model": "gpt-5.6-sol"}},
+        {"type": "response.output_item.done", "item": {**RS, "encrypted_content": reasoning}},
+        {"type": "response.output_item.added", "item": {"type": "message"}},
+        {"type": "response.output_text.delta", "delta": text},
+        {"type": "response.completed", "response": {"usage": {}}},
+    ]))
+
+
+@pytest.mark.parametrize("other, sent", [
+    (ConversationContext(claude_session_id="sess-2"), "of-a"),
+    (ConversationContext(claude_session_id="sess-1", agent_id="agent-7"), "of-a"),   # its own subagent
+    (ConversationContext(claude_session_id="sess-1"), "of-b"),
+])
+def test_the_same_answer_in_another_conversation_does_not_bring_its_reasoning(monkeypatch, other, sent):
+    conns = _install_fake_connections(monkeypatch, [_text_answer("of-a"), _text_answer("of-b"), _stream()])
+    mine = ConversationContext(claude_session_id="sess-1")
+    again = FIRST + [{"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
+                     {"role": "user", "content": "thanks"}]
+    for context, messages in ((mine, FIRST), (other, FIRST), (mine, again)):
+        list(run(_subscription_profile(), _cred(), _body(messages), context=context).body_chunks)
+    replayed = [i["encrypted_content"] for i in json.loads(conns[2].requests[0]["body"])["input"]
+                if i["type"] == "reasoning"]
+    assert replayed == [sent]
+
+
+def test_a_call_id_still_finds_its_reasoning_under_a_new_session_id(monkeypatch):
+    # A fork sends the same history under another id; a call id cannot be mistaken.
+    conns = _install_fake_connections(monkeypatch, [_stream("call_1"), _stream("call_2")])
+    for session, messages in (("sess-1", FIRST), ("sess-2", SECOND)):
+        list(run(_subscription_profile(), _cred(), _body(messages),
+                 context=ConversationContext(claude_session_id=session)).body_chunks)
+    assert RS in json.loads(conns[1].requests[0]["body"])["input"]
+
+
+@pytest.mark.parametrize("asking, signature", [
+    ("sess-1", "sig-1"), ("sess-2", "sig-2"), ("sess-3", "skip_thought_signature_validator")])
+def test_a_gemini_signature_found_by_text_stays_in_its_conversation(monkeypatch, asking, signature):
+    def answer(sig):
+        return FakeHTTPResponse(200, {}, b"data: " + json.dumps({"candidates": [{"content": {"parts": [
+            {"text": "Done.", "thoughtSignature": sig}]}, "finishReason": "STOP"}]}).encode() + b"\n\n")
+
+    conns = _install_fake_connections(monkeypatch, [answer("sig-1"), answer("sig-2"), answer("sig-3")])
+    # A signature goes out only with a tool call, so this one has none of its own.
+    with_a_call = FIRST + [
+        {"role": "assistant", "content": [{"type": "text", "text": "Done."},
+                                          {"type": "tool_use", "id": "call_1", "name": "Bash", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}]}]
+    for session, messages in (("sess-1", FIRST), ("sess-2", FIRST), (asking, with_a_call)):
+        list(run(_subscription_profile(kind="gemini", auth_mode="api_key"), _cred(), _body(messages),
+                 context=ConversationContext(claude_session_id=session)).body_chunks)
+    call = json.loads(conns[2].requests[0]["body"])["contents"][1]["parts"][1]
+    assert call["thoughtSignature"] == signature
+
+
 def test_rejected_reasoning_is_retried_once_without_it(monkeypatch):
     codex_state.remember_reasoning("p1", "gpt-5.6-sol", [codex_state.anchor_for_call("call_1")], [RS])
     reject = FakeHTTPResponse(400, {}, json.dumps({"error": {"message": "The encrypted content could not be verified."}}).encode())
