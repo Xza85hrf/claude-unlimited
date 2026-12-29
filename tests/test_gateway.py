@@ -578,6 +578,26 @@ def test_reauthenticating_a_profile_clears_stuck_auth_invalid_state(pool_env):
     assert transport.calls == 2  # the refreshed credential got tried
 
 
+@pytest.mark.parametrize(("conflict_strategy", "status"), [("use_imported", 200), ("keep_existing", 503)])
+def test_an_import_that_replaces_the_login_clears_stuck_auth_invalid_state(pool_env, monkeypatch, conflict_strategy, status):
+    from claude_unlimited import export_import
+
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", account_uuid="u1", automatic=True, enabled=True)]))
+    store = FakeSecretStore({"a": "tok-dead-long"})
+    store.set_token = store.tokens.__setitem__
+    monkeypatch.setattr(gateway_module, "secret_store", store)
+    monkeypatch.setattr(export_import, "secret_store", store)
+    gw = Gateway(transport=lambda req: fake_response(
+        200 if req.headers.get("Authorization") == "Bearer tok-fresh-long" else 401))
+    assert [gw.handle("POST", "/v1/messages", {}, b"{}").status for _ in range(2)] == [401, 503]
+
+    row = {"name": "A", "kind": "oauth", "account_uuid": "u1", "credential": "tok-fresh-long"}
+    export_import.apply_import(export_import.ParsedBundle(profiles=[row], settings=None, activity=None),
+                               import_profiles=True, import_settings=False, conflict_strategy=conflict_strategy)
+
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").status == status
+
+
 def test_auth_invalid_oauth_profile_self_recovers_via_refresh_token_on_sync(pool_env, monkeypatch):
     # choose() never selects an AUTH_INVALID Profile, so the per-request
     # proactive refresh (_maybe_refresh_credential) can never run for one.

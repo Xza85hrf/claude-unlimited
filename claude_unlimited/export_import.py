@@ -325,6 +325,8 @@ def apply_import(
                         context_window=item.get("context_window"), max_output_tokens=item.get("max_output_tokens"),
                         max_concurrency=item.get("max_concurrency"), background_max_concurrency=item.get("background_max_concurrency"),
                         account_uuid=item.get("account_uuid") or existing.account_uuid,
+                        # The mark by which a running daemon sees the new login.
+                        credential_updated_at=datetime.now(timezone.utc).isoformat(),
                     )
                     pool.profiles = [updated if p.id == existing.id else p for p in pool.profiles]
                     result["profiles_updated"] += 1
