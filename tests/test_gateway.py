@@ -9,7 +9,7 @@ import pytest
 import claude_unlimited.gateway as gateway_module
 from claude_unlimited.config import Pool, Profile, save_pool
 from claude_unlimited.gateway import Gateway
-from claude_unlimited.observation import AuthInvalid, ModelWindow, ProviderUnavailable, UsageSnapshot
+from claude_unlimited.observation import AuthInvalid, ModelWindow, ProviderUnavailable, ShortRateLimit, UsageSnapshot
 from claude_unlimited.proxy import MESSAGES_MAX_REQUEST_BYTES
 from claude_unlimited.router import ProfileState
 from claude_unlimited.upstream import UpstreamResponse
@@ -255,6 +255,42 @@ def test_any_other_429_of_a_claude_account_is_still_a_short_rate_limit(pool_env)
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert (result.status, b"".join(result.body_chunks)) == (429, b"Slow down")
     assert not gw.runtime_snapshot()[result.profile_id].budget_unavailable
+
+
+def _api(pid, priority):
+    return Profile(id=pid, name=pid.upper(), kind="api", priority=priority, automatic=True, enabled=True)
+
+
+@pytest.mark.parametrize("answer, seconds, pause", [(None, 120, 30), (429, 3, 2)])
+def test_a_cooldown_runs_from_the_failure_not_from_the_request(pool_env, gateway_clock, answer, seconds, pause):
+    save_pool(Pool(profiles=[_api("a", 1), _api("b", 2)]))
+
+    def transport(req):
+        if req.headers["x-api-key"] != "tok-a":
+            return fake_response(200)
+        gateway_clock.now += timedelta(seconds=seconds)
+        if answer is None:
+            raise TimeoutError("timed out")
+        return fake_response(answer, {"retry-after": str(pause)})
+
+    gw = Gateway(transport=transport)
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert gw._runtime["a"].cooldown_until == gateway_clock.now + timedelta(seconds=pause)
+
+
+def test_an_account_whose_cooldown_ends_during_a_timeout_takes_the_request(pool_env, gateway_clock):
+    save_pool(Pool(profiles=[_api("a", 1), _api("b", 2)]))
+
+    def transport(req):
+        if req.headers["x-api-key"] == "tok-b":
+            return fake_response(200)
+        gateway_clock.now += timedelta(seconds=120)
+        raise TimeoutError("timed out")
+
+    gw = Gateway(transport=transport)
+    gw.runtime_snapshot()
+    gw._observe("b", ShortRateLimit(retry_after_seconds=60), gateway_clock.now)
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").profile_id == "b"
 
 
 def test_no_profile_after_an_upstream_529_is_reported_as_overloaded(pool_env):

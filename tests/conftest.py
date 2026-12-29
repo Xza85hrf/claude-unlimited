@@ -155,3 +155,22 @@ def no_real_home(monkeypatch, tmp_path):
     home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
 
+
+@pytest.fixture
+def gateway_clock(monkeypatch):
+    """The gateway's wall clock, stopped. `clock.now += timedelta(...)` in a
+    fake transport is an upstream that takes that long to answer."""
+    import datetime as dt
+
+    import claude_unlimited.gateway as gateway
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.now
+
+    class clock:
+        now = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+
+    monkeypatch.setattr(gateway, "datetime", Clock)
+    return clock
