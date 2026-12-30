@@ -7,7 +7,6 @@ in the request URL.
 
 from __future__ import annotations
 
-import math
 import re
 from datetime import datetime
 from typing import Optional
@@ -19,6 +18,7 @@ from .observation import (
     ProviderUnavailable,
     ShortRateLimit,
     Unknown,
+    parse_retry_after,
 )
 
 API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -72,16 +72,6 @@ def refresh(cred: openai_credential.StoredOpenAICredential) -> "openai_login.Ref
     raise openai_login.OpenAILoginError("Gemini API key profiles do not use OAuth refresh.")
 
 
-def _number(value) -> Optional[float]:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
-
-
 def classify(
     status_code: int,
     headers: dict,
@@ -105,7 +95,7 @@ def classify(
     ):
         return AuthInvalid()
     if status_code == 429:
-        return ShortRateLimit(retry_after_seconds=_number(headers.get("retry-after")))
+        return ShortRateLimit(retry_after_seconds=parse_retry_after(headers.get("retry-after"), now))
     if status_code in (500, 502, 503, 504, 529):
-        return ProviderUnavailable(retry_after_seconds=_number(headers.get("retry-after")))
+        return ProviderUnavailable(retry_after_seconds=parse_retry_after(headers.get("retry-after"), now))
     return Unknown(status_code=status_code)

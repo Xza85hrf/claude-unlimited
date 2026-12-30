@@ -30,6 +30,7 @@ from .observation import (
     ShortRateLimit,
     Unknown,
     UsageSnapshot,
+    parse_retry_after,
 )
 
 ALLOWED_HEADERS = (
@@ -152,11 +153,11 @@ def classify(status_code: int, headers: dict[str, str], now: datetime) -> Observ
         if spent:
             resets = [w.resets_at for w in spent if w.resets_at is not None]
             return QuotaExhausted(resets_at=max(resets) if resets else None)
-        retry_after = _parse_float(headers.get("retry-after"))
+        retry_after = parse_retry_after(headers.get("retry-after"), now)
         return ShortRateLimit(retry_after_seconds=retry_after)
 
     if status_code in (500, 502, 503, 529):
-        retry_after = _parse_float(headers.get("retry-after"))
+        retry_after = parse_retry_after(headers.get("retry-after"), now)
         return ProviderUnavailable(retry_after_seconds=retry_after)
 
     if 200 <= status_code < 300:

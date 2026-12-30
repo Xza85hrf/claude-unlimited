@@ -1,5 +1,8 @@
 from datetime import datetime, timezone
 
+import pytest
+
+from claude_unlimited import gemini_backend, grok_observation, openai_observation
 from claude_unlimited.observation import (
     AuthInvalid,
     ProviderUnavailable,
@@ -59,6 +62,25 @@ def test_429_without_rejected_status_is_short_rate_limit():
     obs = classify(429, headers, NOW)
     assert isinstance(obs, ShortRateLimit)
     assert obs.retry_after_seconds == 12.0
+
+
+@pytest.mark.parametrize("classifier", [
+    classify, openai_observation.classify, grok_observation.classify, gemini_backend.classify,
+])
+@pytest.mark.parametrize("status, observation_type", [(429, ShortRateLimit), (503, ProviderUnavailable)])
+@pytest.mark.parametrize("header, seconds", [
+    ("Thu, 20 Aug 2026 00:10:00 GMT", 600.0),
+    ("Thu Aug 20 00:10:00 2026", 600.0),
+    ("Wed, 19 Aug 2026 23:59:59 GMT", None),
+    ("0", 0.0),
+    ("0.5", 0.5),
+    ("-5", None),
+    ("nan", None),
+    ("inf", None),
+    ("bad date", None),
+])
+def test_retry_after_is_a_delay_or_an_http_date(classifier, status, observation_type, header, seconds):
+    assert classifier(status, {"retry-after": header}, NOW) == observation_type(seconds)
 
 
 def test_429_7d_rejected_with_5h_allowed_is_still_quota_exhausted():
