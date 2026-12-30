@@ -970,7 +970,7 @@ it deliberately stays true for 15 minutes after the last request so the dashboar
 - **Overview** — account cards (roomy list or compact cells), live usage and cost, model
   breakdown, each project's share of the tokens in the chosen period, and recent activity.
 - **Profiles** — the full table: search, filter, sort, drag to reorder priority, and a
-  menu to edit, test, disable, or remove.
+  menu to edit, move up or down, test, disable, or remove.
 - **Statistics** — cost and tokens over time, by model, project and account, over ranges
   from the last 24 hours to all time. Also shows which model each request asked for
   against the one that actually served it, an activity grid of calls per day, and what ECO

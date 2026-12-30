@@ -222,6 +222,7 @@ async function loadLocales() {
 async function setLanguage(code, { persist } = { persist: true }) {
   const { strings } = await api(`/api/locales/${encodeURIComponent(code)}`);
   _strings = strings;
+  document.documentElement.lang = code;
   _relativeTime = relativeTimeFormat(code);
   applyTranslations();
   renderNotifList();
@@ -529,6 +530,9 @@ const INTERACTIVE_SELECTOR = [
 // checkboxes, whose click is handled by the row around them.
 const SWITCH_SELECTOR = '.toggle';
 const CHECKBOX_SELECTOR = '.checkbox';
+// Buttons that pick one of a few. Which one is picked shows only in its class,
+// so a screen reader has to be told.
+const CHOICE_SELECTOR = '.seg-btn, .seg2-item, .mini-chart-opt, .mini-metric-opt, .filter-chip, .type-card';
 
 function applyA11ySemantics(root) {
   const scope = root && root.querySelectorAll ? root : document;
@@ -544,6 +548,9 @@ function applyA11ySemantics(root) {
     }
     const isCheckbox = el.matches(CHECKBOX_SELECTOR);
     if (isCheckbox) el.setAttribute('aria-checked', el.classList.contains('on') ? 'true' : 'false');
+    if (el.matches(CHOICE_SELECTOR)) {
+      el.setAttribute('aria-pressed', el.classList.contains('on') || el.classList.contains('sel') ? 'true' : 'false');
+    }
     // A real <button> already has all of this; adding role/tabindex to one is
     // noise at best and wrong at worst.
     if (el.tagName === 'BUTTON') continue;
@@ -558,7 +565,7 @@ function applyA11ySemantics(root) {
 // `.field-group` holding a `.field-label` div next to its input, which looks
 // right and says nothing to a screen reader. Rather than restructure the
 // markup, point each input at the label text that is already there.
-const LABELLABLE_SELECTOR = 'input:not([type=hidden]), select, textarea, .checkbox';
+const LABELLABLE_SELECTOR = 'input:not([type=hidden]), select, textarea, .checkbox, .toggle';
 
 function applyInputLabels(root) {
   const scope = root && root.nodeType === 1 ? root : document;
@@ -571,8 +578,10 @@ function applyInputLabels(root) {
     if (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby')) continue;
     if (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) continue;
 
-    const label = el.closest('.field-group, .field-row, .input-row, .check-row')
-      ?.querySelector('.field-label, .field-title, .check-title');
+    // A switch sits next to its title in a field row, a toggle row, or a
+    // notification row.
+    const label = el.closest('.field-group, .field-row, .input-row, .check-row, .toggle-row, .notif-row')
+      ?.querySelector('.field-label, .field-title, .check-title, .toggle-row-title');
     if (label) {
       if (!label.id) label.id = `lbl-${Math.random().toString(36).slice(2, 9)}`;
       el.setAttribute('aria-labelledby', label.id);
@@ -1747,6 +1756,16 @@ function usageWindowLabelOrBlank(rawLabel) {
   return rawLabel ? usageWindowLabel(rawLabel, '') : '';
 }
 
+function renderProfileActions(p) {
+  const enabledLabel = t('profiles.enabled_label').replace('{name}', () => p.name);
+  const menuLabel = t('profiles.menu_label').replace('{name}', () => p.name);
+  return `
+    <div class="toggle ${p.enabled ? '' : 'off'} toggle-enabled" aria-label="${esc(enabledLabel)}"><div class="toggle-knob"></div></div>
+    <div class="kebab-btn" data-action="kebab" aria-label="${esc(menuLabel)}" aria-haspopup="menu">
+      <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
+    </div>`;
+}
+
 function renderProfileCard(p) {
   const isActive = (_lastStatus && _lastStatus.current_profile_id === p.id) || p.live_agents > 0;
   const statusColors = STATUS_COLORS[p.status_word] || { color: 'var(--good)', bg: 'var(--good-soft)' };
@@ -1812,10 +1831,7 @@ function renderProfileCard(p) {
       <div class="p-foot">
         <div class="p-foot-spacer"></div>
         <span>${p.automatic ? esc(t('profile.auto_rotation_on')) : esc(t('profile.manual_only'))}</span>
-        <div class="toggle ${p.enabled ? '' : 'off'} toggle-enabled"><div class="toggle-knob"></div></div>
-        <div class="kebab-btn" data-action="kebab">
-          <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
-        </div>
+        ${renderProfileActions(p)}
       </div>
     </div>
   `;
@@ -1973,10 +1989,7 @@ function renderProfileTableRow(p) {
       </div>
       <div class="priority-cell"><div class="priority-num">${p.priority}</div></div>
       <div class="row-actions">
-        <div class="toggle ${p.enabled ? '' : 'off'} toggle-enabled"><div class="toggle-knob"></div></div>
-        <div class="kebab-btn" data-action="kebab">
-          <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
-        </div>
+        ${renderProfileActions(p)}
       </div>
     </div>
   `;
@@ -2115,32 +2128,32 @@ async function loadProfilesTable(opts = {}) {
     if (!row) return;
     e.preventDefault();
     row.classList.remove('drag-over');
-    const targetId = row.dataset.id;
-    if (!_dragRowId || _dragRowId === targetId) return;
-
-    // Reordering renumbers the whole list sequentially (1, 2, 3, ...) from
-    // the drop position rather than copying one Profile's priority onto
-    // another, which is a no-op whenever the two already match. Computed
-    // against ALL Profiles, not just the ones the current search/status
-    // filter shows: priority is a global rotation order, so a hidden Profile
-    // still needs a defined position in it.
-    const ordered = _lastProfiles.slice().sort((a, b) => a.priority - b.priority).map((p) => p.id);
-    const fromIdx = ordered.indexOf(_dragRowId);
-    const toIdx = ordered.indexOf(targetId);
-    if (fromIdx === -1 || toIdx === -1) return;
-    ordered.splice(toIdx, 0, ordered.splice(fromIdx, 1)[0]);
-
-    const byId = new Map(_lastProfiles.map((p) => [p.id, p]));
-    const updates = ordered
-      .map((id, i) => ({ id, priority: i + 1 }))
-      .filter(({ id, priority }) => byId.get(id)?.priority !== priority);
-    await Promise.all(updates.map(({ id, priority }) =>
-      api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ priority }) })));
-    // Both views show priority, so both are stale after a reorder — refreshing
-    // only the table left the Overview showing the previous order until
-    // something else happened to reload it.
-    await Promise.all([loadProfilesTable(), loadProfiles()]);
+    if (!_dragRowId || _dragRowId === row.dataset.id) return;
+    await moveProfile(_dragRowId, profilesInPriorityOrder().findIndex((p) => p.id === row.dataset.id));
   });
+}
+
+function profilesInPriorityOrder() {
+  return _lastProfiles.slice().sort((a, b) => a.priority - b.priority);
+}
+
+// Reordering renumbers the whole list sequentially (1, 2, 3, ...) from the new
+// position rather than copying one Profile's priority onto another, which is a
+// no-op whenever the two already match. Computed against ALL Profiles, not just
+// the ones the current search/status filter shows: priority is a global
+// rotation order, so a hidden Profile still needs a defined position in it.
+async function moveProfile(id, toIdx) {
+  const ordered = profilesInPriorityOrder();
+  const fromIdx = ordered.findIndex((p) => p.id === id);
+  if (fromIdx === -1 || !ordered[toIdx]) return;
+  ordered.splice(toIdx, 0, ordered.splice(fromIdx, 1)[0]);
+
+  await Promise.all(ordered.map((p, i) => p.priority !== i + 1
+    && api(`/api/profiles/${p.id}`, { method: 'PATCH', body: JSON.stringify({ priority: i + 1 }) })));
+  // Both views show priority, so both are stale after a reorder — refreshing
+  // only the table left the Overview showing the previous order until
+  // something else happened to reload it.
+  await Promise.all([loadProfilesTable(), loadProfiles()]);
 }
 
 // ---- kebab context menu ----
@@ -2159,12 +2172,16 @@ function openProfileKebabMenu(anchorBtn, profileId) {
 
   const profile = _lastProfiles.find((p) => p.id === profileId);
   if (!profile) return;
+  const place = profilesInPriorityOrder().indexOf(profile);
 
   const items = [
     { icon: '<path d="M4 20l4.2-.7L19 8.5a2 2 0 0 0 0-2.8l-.7-.7a2 2 0 0 0-2.8 0L4.7 15.8 4 20Z"/>', label: t('profiles.menu_edit'), action: 'edit' },
     { icon: '<path d="M3 12h4l2.5-7L13 19l2-7h6"/>', label: t('profiles.menu_view_activity'), action: 'activity' },
     { icon: '<path d="M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z"/><path d="M9 12l2 2 4-4"/>', label: t('profiles.menu_test_connection'), action: 'test' },
     { icon: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>', label: t('profiles.menu_fetch_info'), action: 'fetch_info' },
+    { divider: true },
+    { icon: '<path d="M12 19V5M6 11l6-6 6 6"/>', label: t('profiles.move_up'), action: 'move_up', disabled: place === 0 },
+    { icon: '<path d="M12 5v14M6 13l6 6 6-6"/>', label: t('profiles.move_down'), action: 'move_down', disabled: place === _lastProfiles.length - 1 },
     { divider: true },
     { icon: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/>', label: t('profiles.menu_take_over'), action: 'take_over', title: t('profiles.take_over_tooltip') },
     { icon: '<circle cx="12" cy="5" r="2"/><path d="M12 7v3M6 21v-3a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v3"/><circle cx="6" cy="21" r="1"/><circle cx="18" cy="21" r="1"/>',
@@ -2181,7 +2198,7 @@ function openProfileKebabMenu(anchorBtn, profileId) {
   pop.setAttribute('role', 'menu');
   pop.innerHTML = items.map((it) => it.divider
     ? '<div class="menu-divider"></div>'
-    : `<div class="menu-item ${it.danger ? 'danger' : ''}" role="menuitem" tabindex="-1" data-menu-action="${it.action}" ${it.title ? `title="${esc(it.title)}"` : ''}>
+    : `<div class="menu-item ${it.danger ? 'danger' : ''}" role="menuitem" tabindex="-1" data-menu-action="${it.action}" ${it.title ? `title="${esc(it.title)}"` : ''}${it.disabled ? ' aria-disabled="true"' : ''}>
          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${it.icon}</svg>
          ${esc(it.label)}
        </div>`
@@ -2196,12 +2213,27 @@ function openProfileKebabMenu(anchorBtn, profileId) {
   pop.querySelectorAll('[data-menu-action]').forEach((item) => {
     item.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (item.getAttribute('aria-disabled') === 'true') return;
       const action = item.dataset.menuAction;
       closeKebabMenu();
       // Before the action, so that a dialog it opens gives the focus back here.
       anchorBtn.focus({ preventScroll: true });
       if (action === 'edit') openProfileDetailModal(profileId);
       if (action === 'activity') switchView('activity');
+      if (action === 'move_up' || action === 'move_down') {
+        const toIdx = place + (action === 'move_up' ? -1 : 1);
+        const list = anchorBtn.closest('#profilesTableBody, #profiles');
+        try {
+          await moveProfile(profileId, toIdx);
+          showToast('success', t('profiles.moved').replace('{n}', String(toIdx + 1)), profile.name);
+        } catch (e2) {
+          showToast('error', t('toast.settings_save_failed'), e2.message);
+        }
+        // The redraw put the row somewhere else, and its button lost the focus.
+        if (document.activeElement === document.body) {
+          list?.querySelector(`[data-id="${profileId}"] [data-action="kebab"]`)?.focus();
+        }
+      }
       if (action === 'toggle') {
         if (!(await changeProfile(profileId, { enabled: !profile.enabled }))) return;
         showToast('success', profile.enabled ? t('toast.profile_disabled') : t('toast.profile_enabled'), profile.name);
