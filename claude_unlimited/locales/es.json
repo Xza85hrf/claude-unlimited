@@ -161,6 +161,8 @@
   "modal.add_profile.type_import_name": "Importar sesión actual",
   "modal.add_profile.type_import_desc": "Reutiliza la cuenta ya conectada en claude en este Mac — sin volver a autenticarse",
   "modal.add_profile.type_api_desc": "API de Anthropic, o cualquier gateway compatible con Anthropic",
+  "modal.add_profile.kind_ollama": "Ollama",
+  "modal.add_profile.type_ollama_desc": "Modelos en este equipo. Pon el que quieras usar en Forzar modelo",
   "modal.add_profile.name_label": "Nombre",
   "modal.add_profile.name_placeholder": "Max personal",
   "modal.add_profile.kind_oauth": "Suscripción de Claude",

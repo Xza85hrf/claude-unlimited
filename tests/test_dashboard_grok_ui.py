@@ -65,6 +65,31 @@ def test_a_codex_detail_modal_shows_its_request_limits_and_saves_them(rendered):
     assert "max_concurrency" not in rendered["grok_detail_save"]   # a save of it would be refused
 
 
+def test_the_add_profile_dialog_has_an_ollama_card_and_the_languages_name_it():
+    page = (PKG / "static" / "index.html").read_text(encoding="utf-8")
+    card = re.search(r'<div class="type-card" data-type-card="ollama">.*?data-i18n="modal.add_profile.kind_ollama">([^<]*)<'
+                     r'.*?data-i18n="modal.add_profile.type_ollama_desc">([^<]*)<', page, re.S)
+    assert card and card.group(1) == "Ollama" and "Force model" in card.group(2)
+    for code in ("en", "de", "es", "ro"):
+        strings = json.loads((PKG / "locales" / f"{code}.json").read_text(encoding="utf-8"))
+        assert strings["modal.add_profile.kind_ollama"] == "Ollama" and strings["modal.add_profile.type_ollama_desc"]
+
+
+def test_ollama_fills_in_the_api_form_and_is_saved_as_an_api_profile(rendered):
+    ollama = rendered["ollama"]
+    assert ollama["picked"] == ["http://localhost:11434", "no-key-needed"] and ollama["form"] == ["", ""]
+    sent = ollama["sent"]
+    assert (sent["kind"], sent["base_url"], sent["credential"]) == ("api", "http://localhost:11434", "no-key-needed")
+    assert len(sent["credential"]) >= 8   # a shorter one is refused as incomplete
+
+
+def test_what_ollama_filled_in_goes_with_the_choice_and_what_was_edited_stays(rendered):
+    ollama = rendered["ollama"]
+    assert ollama["picked_again"] == ["http://192.168.1.20:11434", "no-key-needed"]
+    assert ollama["edited_then_api"] == ["http://192.168.1.20:11434", ""]
+    assert ollama["then_api"] == ["", ""]
+
+
 def test_the_model_table_merges_the_grok_list_by_claude_model_and_keeps_rows_only_in_one(rendered):
     # codex list: opus, sonnet; grok list: opus, haiku -> opus shares a row, sonnet has no Grok pair, haiku is Grok-only
     assert rendered["map_rows"] == ["gmodel_0=grok-x", "geffort_0=high", "gmodel_1=", "geffort_1=",

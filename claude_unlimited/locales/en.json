@@ -161,6 +161,8 @@
   "modal.add_profile.type_import_name": "Import current login",
   "modal.add_profile.type_import_desc": "Reuse the account already logged into claude on this Mac — no re-auth",
   "modal.add_profile.type_api_desc": "Anthropic API, or any Anthropic-compatible gateway",
+  "modal.add_profile.kind_ollama": "Ollama",
+  "modal.add_profile.type_ollama_desc": "Models on this computer. Put the one to use into Force model",
   "modal.add_profile.name_label": "Name",
   "modal.add_profile.name_placeholder": "Personal Max",
   "modal.add_profile.kind_oauth": "Claude subscription",

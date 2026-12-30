@@ -161,6 +161,8 @@
   "modal.add_profile.type_import_name": "Importă autentificarea curentă",
   "modal.add_profile.type_import_desc": "Reutilizează contul deja autentificat în claude pe acest Mac — fără re-autentificare",
   "modal.add_profile.type_api_desc": "API Anthropic, sau orice gateway compatibil Anthropic",
+  "modal.add_profile.kind_ollama": "Ollama",
+  "modal.add_profile.type_ollama_desc": "Modele de pe acest computer. Pune-l pe cel dorit la Forțează modelul",
   "modal.add_profile.name_label": "Nume",
   "modal.add_profile.name_placeholder": "Personal Max",
   "modal.add_profile.kind_oauth": "Abonament Claude",

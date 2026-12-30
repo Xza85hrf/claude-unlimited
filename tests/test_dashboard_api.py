@@ -242,6 +242,19 @@ def test_add_profile_accepts_the_dashboard_form_payload(running_server):
     assert [p["live_agents"] for p in body["profiles"]] == [0, 0]
 
 
+def test_the_payload_the_ollama_choice_fills_is_accepted(running_server):
+    base, token = running_server
+    headers = {"X-CSRF-Token": token, "Content-Type": "application/json"}
+    form = {"kind": "api", "name": "Ollama", "credential": "no-key-needed", "base_url": "http://localhost:11434",
+            "force_model": "qwen3:8b", "switch_threshold": 98, "automatic": True, "auth_mode": "api_key",
+            "priority": 1, "forced_for_subagents": False, "leave_on_fable_limit": False}
+    status, body = _request(f"{base}/api/profiles", "POST", form, headers=headers)
+    assert status == 201, body
+    p = body["profile"]
+    assert (p["kind"], p["base_url"], p["force_model"], p["auth_mode"]) == (
+        "api", "http://localhost:11434", "qwen3:8b", "api_key")
+
+
 def test_a_disabled_account_never_reports_live_agents(running_server, monkeypatch):
     import claude_unlimited.daemon as daemon
     base, token = running_server

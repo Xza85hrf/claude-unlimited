@@ -150,6 +150,21 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   await run(`saveProfileDetail()`);
   out.codex_detail_save = JSON.parse((calls.find((c) => c.method === 'PATCH') || {}).body || 'null');
 
+  // "Ollama" in Add profile: the API endpoint form with an address and a key filled in.
+  const [url, credential] = ['f_base_url', 'f_credential'].map((id) => document.getElementById(id));
+  const pick = (card) => { run(`selectType('${card}')`); return [url.value, credential.value]; };
+  credential.value = 'sk-ant-typed-before';
+  out.ollama = { picked: pick('ollama'), form: [els.manualPane.style.display, els.f_base_url_wrap.style.display] };
+  document.getElementById('f_name').value = 'Local';
+  calls.length = 0;
+  await run(`submitProfile()`);
+  out.ollama.sent = JSON.parse(calls.find((c) => c.method === 'POST').body);
+  url.value = 'http://192.168.1.20:11434';
+  out.ollama.picked_again = pick('ollama');
+  out.ollama.edited_then_api = pick('api');
+  pick('ollama');
+  out.ollama.then_api = pick('api');
+
   // Every action behind the confirm dialog, refused: the stub answers 404 to all of them.
   delete responses['/api/profiles/c1'];   // an earlier step may have answered for it
   run(`openProfileDetailModal('c1')`);
