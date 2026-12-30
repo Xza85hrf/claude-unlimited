@@ -3722,9 +3722,19 @@ async function loadDaemonServiceStatus() {
   }
 }
 
-async function toggleAutostart() {
+function toggleAutostart() {
   const toggle = document.getElementById('autostartToggle');
-  const installing = toggle.classList.contains('off');
+  if (toggle.classList.contains('off')) return setAutostart(true);
+  openConfirmModal({
+    title: t('settings.daemon.autostart_off_title'),
+    body: t('settings.daemon.autostart_off_body'),
+    confirmText: 'STOP',
+    actionLabel: t('settings.daemon.autostart_off_action'),
+    onConfirm: () => setAutostart(false),
+  });
+}
+
+async function setAutostart(installing) {
   try {
     if (installing) {
       const port = Number(window.location.port) || 4317;
@@ -3733,6 +3743,12 @@ async function toggleAutostart() {
       await api('/api/service/uninstall', { method: 'POST', body: '{}' });
     }
   } catch (e) {
+    if (!installing && e instanceof TypeError) {
+      // The service this stops is the daemon that would answer. No answer is
+      // what success looks like, so let the connection banner tell it.
+      await checkConnection();
+      return;
+    }
     showToast('error', t('toast.autostart_failed'), e.message);
   }
   await loadDaemonServiceStatus();

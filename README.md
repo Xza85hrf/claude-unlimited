@@ -237,7 +237,8 @@ credentials are stored with Windows DPAPI instead of the Keychain.
 > please [open an issue](https://github.com/DevDock-AI/claude-unlimited/issues).
 
 Don't want it starting on login? Turn it off in **Settings → Daemon**, or run
-`claude-unlimited uninstall`. It keeps running either way until you stop it.
+`claude-unlimited uninstall`. Both also stop the background service;
+`claude-unlimited code` starts the daemon again when you need it.
 
 > **Using an AI agent to set this up?** Point it at
 > [`AGENTS.md`](AGENTS.md) — it spells out the install, what's safe, and the
@@ -1283,7 +1284,7 @@ Auto-start on login — the same thing **Settings → Daemon** controls.
 | Command | What it's for |
 |---|---|
 | `claude-unlimited install` | Start automatically on login (`launchd` / `systemd --user` / Task Scheduler), and start now. |
-| `claude-unlimited uninstall` | Stop starting on login. |
+| `claude-unlimited uninstall` | Stop starting on login, and stop the service now. |
 | `claude-unlimited service-start` | Start the background daemon now. |
 | `claude-unlimited service-stop` | Stop it. |
 | `claude-unlimited hud install` / `status` / `remove` | macOS only. The HUD installs and updates itself, so this is rarely needed: `install` brings it back (or re-downloads it), `status` shows whether it is installed and starts at login, `remove` takes it away **and keeps it away** until you run `install`. |

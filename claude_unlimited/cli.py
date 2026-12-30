@@ -2814,7 +2814,7 @@ def main(argv=None) -> int:
     sub.add_parser("grok-token", help=argparse.SUPPRESS)   # run by the launched grok, not by a person
     install_p = sub.add_parser("install", help="register the daemon to start automatically on login")
     install_p.add_argument("--port", type=int, default=DEFAULT_PORT)
-    sub.add_parser("uninstall", help="stop the daemon from starting automatically on login")
+    sub.add_parser("uninstall", help="stop the background daemon and no longer start it on login")
     sub.add_parser("service-start", help="start the installed background daemon now")
     sub.add_parser("service-stop", help="stop the installed background daemon")
     hud_p = sub.add_parser("hud", help="install, check or remove the macOS HUD (it installs itself by default)")
