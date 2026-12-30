@@ -802,7 +802,7 @@ def _parse_sse_frame(frame: bytes) -> Optional[dict]:
         return None
     try:
         parsed = json.loads(data_line)
-    except json.JSONDecodeError:
+    except ValueError:  # JSONDecodeError, or UnicodeDecodeError
         return None
     # `data: "hi"`, `data: [1,2]` and `data: null` are all valid JSON and none
     # of them is an event. Returning them would hand a str/list/None to

@@ -765,6 +765,28 @@ def test_a_multi_read_stream_without_a_terminal_event_still_fails(monkeypatch):
     assert b"IncompleteRead" in chunks
 
 
+def test_a_frame_that_is_not_utf8_is_skipped_not_fatal(monkeypatch):
+    events = [
+        {"type": "response.output_item.added", "output_index": 0,
+         "item": {"type": "message", "id": "m1", "role": "assistant", "content": []}},
+        {"type": "response.output_text.delta", "output_index": 0, "delta": "hello "},
+        {"type": "response.output_text.delta", "output_index": 0, "delta": "world"},
+        {"type": "response.completed", "response": {"usage": {}}},
+    ]
+    body = _sse_body(events[:2]) + b'data: {"type": "junk", "text": "\xff"}\n\n' + _sse_body(events[2:])
+    chunks = _run_stream(monkeypatch, FakeHTTPResponse(200, {"content-type": "text/event-stream"}, body))
+    assert b"event: error" not in chunks
+    assert b"hello " in chunks and b"world" in chunks and b"message_stop" in chunks
+
+
+def test_a_stream_cut_inside_a_character_reports_the_cut(monkeypatch):
+    delta = {"type": "response.output_text.delta", "output_index": 0, "delta": "za\u017c"}
+    body = f"data: {json.dumps(delta, ensure_ascii=False)}".encode().split(b"\xbc")[0]   # half of the last letter
+    chunks = _run_stream(monkeypatch, IncompleteChunkedHTTPResponse(200, {"content-type": "text/event-stream"}, body))
+    assert b"event: error" in chunks
+    assert b"IncompleteRead" in chunks
+
+
 def test_a_non_dict_json_frame_is_skipped_not_fatal(monkeypatch):
     """`data: "hi"` parses as a str, and `event.get(...)` on a str raises
     AttributeError — which the broad handler turns into an aborted stream. A
