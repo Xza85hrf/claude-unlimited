@@ -14,6 +14,7 @@ passphrase or a stale file therefore cannot silently mutate local state.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 from dataclasses import asdict, dataclass, replace
@@ -232,6 +233,45 @@ def _with_checked_credential(item: dict) -> dict:
     return {**item, "credential": credential}
 
 
+def _is_same_server(p: Profile, item: dict) -> bool:
+    return (p.kind, p.auth_mode, p.base_url) == (
+        item.get("kind"), item.get("auth_mode", "api_key"), item.get("base_url"))
+
+
+def _stored_keys(rows: list) -> dict:
+    """The stored key of every Profile that a row without an account id can
+    stand for. Read before CONFIG_LOCK is taken, and once each: a keystore that
+    waits for its password would hold up every save until it is answered."""
+    keys = {}
+    for p in load_pool().profiles:
+        if any(_is_same_server(p, item) for item in rows if not item.get("account_uuid")):
+            with contextlib.suppress(Exception):   # unreadable means uncorroborated, so a new row
+                keys[p.id] = secret_store.get_token(p.id)
+    return keys
+
+
+def _match_by_key(rows: list, profiles: list, keys: dict) -> dict:
+    """The Profile each row without an account id stands for, by the row's
+    place in the bundle: the one with the same server and the same stored key.
+    Accounts can share both (one for each model of a server), so a Profile
+    stands for one row only, and goes to the row with its name and models
+    before any other. After that the name or the models have to be the same."""
+    found, free = {}, list(profiles)
+    for same_name, same_models in ((True, True), (True, False), (False, True)):
+        for n, item in enumerate(rows):
+            if n in found or item.get("account_uuid"):
+                continue
+            models = tuple(item.get(k) for k in ("default_model", "force_model", "codex_model"))
+            match = next((p for p in free
+                          if (p.name == item["name"] or not same_name)
+                          and ((p.default_model, p.force_model, p.codex_model) == models or not same_models)
+                          and _is_same_server(p, item) and keys.get(p.id) == item["credential"]), None)
+            if match is not None:
+                found[n] = match
+                free.remove(match)
+    return found
+
+
 def apply_import(
     parsed: ParsedBundle,
     *,
@@ -268,6 +308,7 @@ def apply_import(
         # Every credential is read before the first one is stored, so a bad one
         # leaves nothing half imported.
         incoming_profiles = [_with_checked_credential(item) for item in parsed.profiles]
+        stored_keys = _stored_keys(incoming_profiles)
         # Stored only after every row has passed: a login replaced by a bundle
         # that is then refused is gone.
         credentials = {}
@@ -276,7 +317,8 @@ def apply_import(
             # Scoped by kind and auth_mode: a Claude login and a ChatGPT one
             # (or a ChatGPT key) can store the same id without being one account.
             by_account = {(p.kind, p.auth_mode, p.account_uuid): p for p in pool.profiles if p.account_uuid}
-            for item in incoming_profiles:
+            by_key = _match_by_key(incoming_profiles, pool.profiles, stored_keys)
+            for n, item in enumerate(incoming_profiles):
                 # A bundle is a file from somewhere else, so it gets the same
                 # auth_mode rule a create or a PATCH gets: a Grok Profile can
                 # only be grok_subscription. Raising rather than dropping the
@@ -298,7 +340,7 @@ def apply_import(
                         item = {**item, "account_uuid": openai_credential.subscription_key(
                             cred.account_id, cred.id_token)}
                 key = (item.get("kind"), item.get("auth_mode", "api_key"), item.get("account_uuid"))
-                existing = by_account.get(key) if item.get("account_uuid") else None
+                existing = by_account.get(key) if item.get("account_uuid") else by_key.get(n)
                 if existing is None and cred is not None and cred.account_id \
                         and item.get("account_uuid") != cred.account_id:
                     # The local row may predate the user-scoped key and still

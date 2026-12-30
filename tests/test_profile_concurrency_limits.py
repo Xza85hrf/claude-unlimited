@@ -818,6 +818,7 @@ def test_export_and_import_carry_both_limits(store):
     parsed = export_import.import_bundle(bundle, passphrase="a passphrase for tests")
     assert (parsed.profiles[0]["max_concurrency"], parsed.profiles[0]["background_max_concurrency"]) == (4, 2)
 
+    profile_repo.reset_all_profiles()
     export_import.apply_import(parsed, import_profiles=True, import_settings=False)
     imported = [p for p in load_pool().profiles if p.name == "Server"][-1]
     assert (imported.max_concurrency, imported.background_max_concurrency) == (4, 2)

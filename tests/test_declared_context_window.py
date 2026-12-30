@@ -300,6 +300,7 @@ def test_export_and_import_carry_both_fields(store):
     parsed = export_import.import_bundle(bundle, passphrase="a passphrase for tests")
     assert (parsed.profiles[0]["context_window"], parsed.profiles[0]["max_output_tokens"]) == (65536, 8192)
 
+    profile_repo.reset_all_profiles()
     export_import.apply_import(parsed, import_profiles=True, import_settings=False)
     imported = [p for p in load_pool().profiles if p.name == "Server"][-1]
     assert (imported.context_window, imported.max_output_tokens) == (65536, 8192)
