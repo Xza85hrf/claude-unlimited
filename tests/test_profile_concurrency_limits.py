@@ -453,7 +453,7 @@ def test_a_pinned_turn_keeps_waiting_for_its_own_profile_when_that_cools_down(st
     waiting, waited = _start_turns(gw, 1, forced_profile_id="s")
     time.sleep(0.1)
     with gw._lock:
-        gw._observe_network_failure("s", datetime.now(timezone.utc))
+        gw._observe_network_failure("s")
     time.sleep(0.4)
     assert waited == []
 

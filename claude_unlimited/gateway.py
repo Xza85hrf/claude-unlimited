@@ -1487,7 +1487,6 @@ class Gateway:
                client_gone: Optional[threading.Event], query: str) -> GatewayResult:
         """handle()'s rotation loop. Notes in `attempt` what each attempt
         takes, for handle() to give back if an exception leaves this."""
-        now = datetime.now(timezone.utc)
         attempted: set[str] = set()
         thinking_repair_attempted = False
         waited = False
@@ -1544,6 +1543,7 @@ class Gateway:
                 pool = load_pool()
                 snapshot = self._sync_snapshot(pool)
                 pre_recovery_states = {rt.profile_id: rt.state for rt in snapshot.profiles}
+                now = datetime.now(timezone.utc)   # per attempt: the one before may have waited out a timeout
                 snapshot = recover_expired_cooldowns(snapshot, now)
                 self._runtime = {rt.profile_id: rt for rt in snapshot.profiles}
                 if forced_profile_id is None:
@@ -1606,7 +1606,6 @@ class Gateway:
                     waited = True
                     attempts_left += 1
                     time.sleep(max(wait, 0.0) + random.uniform(0.05, COOLDOWN_WAIT_SPREAD_SECONDS))
-                    now = datetime.now(timezone.utc)
                     continue
 
             if decision.reason == "no_profile_fits_request" and guard is not None:
@@ -1696,7 +1695,7 @@ class Gateway:
             try:
                 credential = credential_text.checked(secret_store.get_token(profile.id))
             except credential_text.UnusableCredential as exc:
-                self._credential_unusable(pool, profile, str(exc), now)
+                self._credential_unusable(pool, profile, str(exc))
                 continue
             except Exception:
                 # NOT QuotaExhausted, which this used to report. A credential
@@ -1710,7 +1709,7 @@ class Gateway:
                 # reason. ProviderUnavailable cools it down for a bounded
                 # time and lets it come back on its own.
                 with self._lock:
-                    self._observe_network_failure(profile.id, now)
+                    self._observe_network_failure(profile.id)
                 continue
 
             # Compact before the kind branch: oauth, api and codex all send the
@@ -1870,7 +1869,7 @@ class Gateway:
                     return kept
                 with self._lock:
                     self._mark_profile_idle(profile.id, slot)
-                    self._observe_network_failure(profile.id, now)
+                    self._observe_network_failure(profile.id)
                 if forced_profile_id is not None:
                     # No other Profile to fall back to when pinned — fail
                     # the request clearly instead of a pointless immediate
@@ -1907,7 +1906,7 @@ class Gateway:
                         return kept
                     with self._lock:
                         self._mark_profile_idle(profile.id, slot)
-                        self._observe_network_failure(profile.id, now)
+                        self._observe_network_failure(profile.id)
                     if forced_profile_id is not None:
                         activity.record("error", f"{profile.name} — could not reach upstream",
                                         meta="pinned profile, error body disconnected")
@@ -1955,7 +1954,7 @@ class Gateway:
                         return kept
                     with self._lock:
                         self._mark_profile_idle(profile.id, slot)
-                        self._observe_network_failure(profile.id, now)
+                        self._observe_network_failure(profile.id)
                     if forced_profile_id is not None:
                         activity.record("error", f"{profile.name} — could not reach upstream",
                                         meta="pinned profile, error body disconnected")
@@ -1985,7 +1984,7 @@ class Gateway:
                     resp.connection.close()
                     with self._lock:
                         self._mark_profile_idle(profile.id, slot)
-                        self._observe_network_failure(profile.id, now)
+                        self._observe_network_failure(profile.id)
                     if forced_profile_id is not None:
                         activity.record("error", f"{profile.name} — could not reach upstream",
                                          meta="pinned profile, not rotating")
@@ -2027,7 +2026,7 @@ class Gateway:
                 if forced_profile_id is None:
                     observation, moves_on = self._after_refusal(
                         profile, observation, resp.status, attempted, fit, turn=is_turn)
-                self._observe(profile.id, observation, now)
+                self._observe(profile.id, observation)
                 if isinstance(observation, ProviderUnavailable):
                     self._unavailable_cause[profile.id] = "overloaded" if resp.status in (503, 529) else "error"
             if kept_in_overload:
@@ -2349,7 +2348,7 @@ class Gateway:
         except openai_bridge.OpenAIBridgeError as exc:
             with self._lock:  # same atomicity reasoning as the Anthropic path
                 self._mark_profile_idle(profile.id)
-                self._observe_network_failure(profile.id, now)
+                self._observe_network_failure(profile.id)
             if forced_profile_id is not None:
                 activity.record("error", f"{profile.name} — could not reach {provider}",
                                  meta=f"pinned profile, not rotating ({exc})")
@@ -2396,7 +2395,7 @@ class Gateway:
             if forced_profile_id is None:
                 observation, moves_on = self._after_refusal(
                     profile, observation, result.status, attempted, fit)
-            self._observe(profile.id, observation, now)
+            self._observe(profile.id, observation)
         self._maybe_request_usage_recheck(profile.id, observation)
         new_rt = self._runtime.get(profile.id)
         self._persist()
@@ -2604,7 +2603,6 @@ class Gateway:
         guard, model mapping or parity — the body is codex's own and goes
         out unchanged, except that a conversation moving to a different
         account loses the reasoning ciphertext the previous one minted."""
-        now = datetime.now(timezone.utc)
         pool = load_pool()
         if not pool.settings.codex_cli_serving:
             return self._codex_cli_result(400, codex_cli.error_body(
@@ -2629,6 +2627,7 @@ class Gateway:
             with self._lock:
                 pool = load_pool()
                 snapshot = self._sync_snapshot(pool)
+                now = datetime.now(timezone.utc)
                 snapshot = recover_expired_cooldowns(snapshot, now)
                 self._runtime = {rt.profile_id: rt for rt in snapshot.profiles}
                 decision = self._codex_cli_decision(pool, snapshot, now, thread, attempted, forced_profile_id)
@@ -2649,11 +2648,11 @@ class Gateway:
             try:
                 cred = openai_credential.decode(credential_text.checked(secret_store.get_token(profile.id)))
             except credential_text.UnusableCredential as exc:
-                self._credential_unusable(pool, profile, str(exc), now)
+                self._credential_unusable(pool, profile, str(exc))
                 continue
             except Exception:
                 with self._lock:   # a locked keystore is transient, not this account's quota
-                    self._observe_network_failure(profile.id, now)
+                    self._observe_network_failure(profile.id)
                 if forced_profile_id is not None:
                     return self._codex_cli_unavailable(pool, snapshot, "forced_profile_credential_unreadable",
                                                        forced_profile_id)
@@ -2692,7 +2691,7 @@ class Gateway:
                     conn.close()
                 with self._lock:
                     self._mark_profile_idle(profile.id)
-                    self._observe_network_failure(profile.id, now)
+                    self._observe_network_failure(profile.id)
                 activity.record("error", f"codex CLI: {profile.name} — could not reach OpenAI", meta=str(exc)[:200])
                 if forced_profile_id is not None:
                     # 400, not 503: codex retries any 5xx ~30 times in 24s,
@@ -2715,7 +2714,7 @@ class Gateway:
             with self._lock:
                 if credits is not None:
                     self._record_credits(profile.id, credits)
-                self._observe(profile.id, observation, now)
+                self._observe(profile.id, observation)
             self._maybe_request_usage_recheck(profile.id, observation)
             self._persist()
             if isinstance(observation, AuthInvalid) and old_state != ProfileState.AUTH_INVALID:
@@ -2947,6 +2946,7 @@ class Gateway:
             with self._lock:
                 pool = load_pool()
                 snapshot = self._sync_snapshot(pool)
+                now = datetime.now(timezone.utc)
                 snapshot = recover_expired_cooldowns(snapshot, now)
                 self._runtime = {rt.profile_id: rt for rt in snapshot.profiles}
                 decision = self._grok_cli_decision(pool, snapshot, now, thread, attempted, forced_profile_id)
@@ -2965,11 +2965,11 @@ class Gateway:
             try:
                 cred = openai_credential.decode(credential_text.checked(secret_store.get_token(profile.id)))
             except credential_text.UnusableCredential as exc:
-                self._credential_unusable(pool, profile, str(exc), now)
+                self._credential_unusable(pool, profile, str(exc))
                 continue
             except Exception:
                 with self._lock:   # a locked keystore is transient, not this account's quota
-                    self._observe(profile.id, ProviderUnavailable(retry_after_seconds=None), now)
+                    self._observe(profile.id, ProviderUnavailable(retry_after_seconds=None))
                 if forced_profile_id is not None:
                     return self._grok_cli_unavailable(pool, snapshot, "forced_profile_credential_unreadable",
                                                       forced_profile_id)
@@ -3008,7 +3008,7 @@ class Gateway:
                     conn.close()
                 with self._lock:
                     self._mark_profile_idle(profile.id)
-                    self._observe(profile.id, ProviderUnavailable(retry_after_seconds=None), now)
+                    self._observe(profile.id, ProviderUnavailable(retry_after_seconds=None))
                 activity.record("error", f"grok CLI: {profile.name} — could not reach xAI", meta=str(exc)[:200])
                 if forced_profile_id is not None:
                     # 400, not 5xx: a pinned session has nowhere else to go, and
@@ -3023,7 +3023,7 @@ class Gateway:
                 period_end=known.resets_at if known is not None else None)
             old_state = known.state if known is not None else None
             with self._lock:
-                self._observe(profile.id, observation, now)
+                self._observe(profile.id, observation)
             self._maybe_request_usage_recheck(profile.id, observation)
             if status < 400 and profile.id not in self.usage_observed_at() and self._request_usage_recheck(profile.id):
                 # A Grok reply carries no usage, so a never-read account would
@@ -4751,7 +4751,7 @@ class Gateway:
                                             "retried in a few seconds.")
         return "no_eligible_profile", None
 
-    def _credential_unusable(self, pool: Pool, profile: Profile, why: str, now: datetime) -> None:
+    def _credential_unusable(self, pool: Pool, profile: Profile, why: str) -> None:
         """A stored credential no request can carry (credential_text) gets the
         state a rejected one gets. Saving it again clears it. Found before
         anything is built from it: http.client's own refusal is neither an
@@ -4759,14 +4759,14 @@ class Gateway:
         request, and its text can hold the key."""
         with self._lock:
             old_rt = self._runtime.get(profile.id)
-            self._observe(profile.id, AuthInvalid(), now)
+            self._observe(profile.id, AuthInvalid())
         self._persist()
         if old_rt is None or old_rt.state != ProfileState.AUTH_INVALID:
             activity.record("error", f"{profile.name} needs re-authentication", meta=why)
             notifications.notify_if_enabled("needs_attention", "Claude Unlimited",
                                               f"{profile.name} needs re-authentication.", pool.settings)
 
-    def _observe_network_failure(self, profile_id: str, now: datetime) -> None:
+    def _observe_network_failure(self, profile_id: str) -> None:
         """A transient failure reaching this Profile's upstream (network,
         a cut-off body, a locked keystore). Cooled down as ProviderUnavailable,
         except that the last Profile able to serve gets only a few seconds:
@@ -4776,12 +4776,15 @@ class Gateway:
                      and rt.state in (ProfileState.ELIGIBLE, ProfileState.DRAINING)
                      for rt in self._runtime.values())
         retry_after = None if others else LAST_PROFILE_NETWORK_COOLDOWN_SECONDS
-        self._observe(profile_id, ProviderUnavailable(retry_after_seconds=retry_after), now)
+        self._observe(profile_id, ProviderUnavailable(retry_after_seconds=retry_after))
         self._unavailable_cause[profile_id] = "network"
 
-    def _observe(self, profile_id: str, observation, now: datetime) -> None:
+    def _observe(self, profile_id: str, observation, now: Optional[datetime] = None) -> None:
+        """`now` defaults to this moment and not to the start of the request:
+        a cooldown runs from the failure, which can be a timeout later. Caller
+        holds the lock."""
         snapshot = PoolSnapshot(profiles=list(self._runtime.values()), current_profile_id=self._current_profile_id)
-        updated = observe(snapshot, profile_id, observation, now)
+        updated = observe(snapshot, profile_id, observation, now or datetime.now(timezone.utc))
         self._runtime = {rt.profile_id: rt for rt in updated.profiles}
         if isinstance(observation, UsageSnapshot):
             self._usage_observed_at[profile_id] = time.time()

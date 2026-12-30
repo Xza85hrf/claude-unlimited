@@ -163,7 +163,8 @@ their own pointer, so they never move the account Claude Code is on.
 - On an account whose requests are translated, a body that is not a JSON object is answered
   with a 400. It says nothing about the account, so no Profile is cooled down for it.
 - A cooldown honours a real `Retry-After`; with none, it backs off exponentially, because
-  retrying a rate-limited endpoint every minute never lets the window clear.
+  retrying a rate-limited endpoint every minute never lets the window clear. Either way it
+  runs from the moment of the failure, not from the start of the request.
 - A 529 or 503 from Anthropic is an overload of the API, not of one account. It is relayed
   as sent, and the Claude subscription that got it keeps its place, with no cooldown, unless
   an account of another kind (Codex, Grok, Gemini, API key) is eligible and can hold the

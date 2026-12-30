@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 
 import pytest
 
@@ -294,6 +295,22 @@ def test_api_server_error_is_relayed_when_the_alternative_cannot_hold_the_reques
     assert (result.status, result.profile_id) == (502, "a")
     assert gw.runtime_snapshot()["a"].state == ProfileState.ELIGIBLE
     assert served == []
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_codex_cooldown_runs_from_the_failure_not_from_the_request(pool_env, monkeypatch, gateway_clock, answers):
+    save_pool(Pool(profiles=[_codex_profile()]))
+
+    def fake_run(*args, **kwargs):
+        gateway_clock.now += timedelta(seconds=300)
+        if not answers:
+            raise gateway_module.openai_bridge.OpenAIBridgeError("timed out")
+        return OpenAIBridgeResult(status=503, headers={}, body_chunks=iter([b"busy"]))
+
+    monkeypatch.setattr(gateway_module.openai_bridge, "run", fake_run)
+    gw = Gateway()
+    gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="c")
+    assert gw._runtime["c"].cooldown_until > gateway_clock.now
 
 
 def test_openai_bridge_connection_failure_rotates_to_next_profile(pool_env, monkeypatch):
