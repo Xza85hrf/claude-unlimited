@@ -103,6 +103,10 @@ class Profile:
     # reserves prompt + max_tokens per request needs it, and with
     # context_window set it is the reply reserve kept out of the input budget.
     max_output_tokens: Optional[int] = None
+    # api kind only, optional: how many seconds the server may send nothing
+    # during a request before it is given up. Unset, the limits in upstream.py
+    # apply. A server at home can need minutes to read a long prompt.
+    max_silence_seconds: Optional[int] = None
     # api kind only, optional: a URL on base_url's own host that answers 2xx
     # while the server is up. Read while the user is active, with no
     # credential; two failed reads in a row cool the Profile down while
@@ -153,6 +157,9 @@ class Profile:
 # Profile kinds that can hold max_concurrency and background_max_concurrency: a
 # model server the user runs, and a ChatGPT/OpenAI account.
 CONCURRENCY_KINDS = ("api", "codex")
+
+# The most max_silence_seconds may be. A server that hangs is waited for this long.
+SILENCE_SECONDS_MAX = 3600
 
 UPDATE_MODES = ("auto_install", "auto_download", "manual")
 # ECO tiers. "off" is the shipped default; see Settings.eco_tier.
@@ -397,16 +404,19 @@ def normalize_server_limits(profiles: List[Profile]) -> List[Profile]:
     turn, so each reads as unset instead."""
     normalized = []
     for p in profiles:
-        window = cap = slots = subagent_slots = None
+        window = cap = silence = slots = subagent_slots = None
         if p.kind == "api":
             window, cap = _positive_int(p.context_window), _positive_int(p.max_output_tokens)
             if window and gpt_windows.declared_window(None, window, cap).budget < gpt_windows.MIN_DECLARED_BUDGET:
                 window = None
+            silence = _positive_int(p.max_silence_seconds)
+            if silence and silence > SILENCE_SECONDS_MAX:
+                silence = None
         if p.kind in CONCURRENCY_KINDS:
             slots, subagent_slots = _positive_int(p.max_concurrency), _positive_int(p.background_max_concurrency)
             if subagent_slots and (not slots or subagent_slots >= slots):
                 subagent_slots = None
-        normalized.append(replace(p, context_window=window, max_output_tokens=cap,
+        normalized.append(replace(p, context_window=window, max_output_tokens=cap, max_silence_seconds=silence,
                                   max_concurrency=slots, background_max_concurrency=subagent_slots,
                                   health_url=_health_url(p) if p.kind == "api" else None))
     return normalized
@@ -495,6 +505,7 @@ def _parse_pool(text: str) -> Pool:
             monthly_budget_cap=p.get("monthly_budget_cap"),
             context_window=p.get("context_window"),
             max_output_tokens=p.get("max_output_tokens"),
+            max_silence_seconds=p.get("max_silence_seconds"),
             health_url=p.get("health_url"),
             max_concurrency=p.get("max_concurrency"),
             background_max_concurrency=p.get("background_max_concurrency"),

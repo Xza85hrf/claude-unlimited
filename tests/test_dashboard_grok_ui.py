@@ -65,6 +65,11 @@ def test_a_codex_detail_modal_shows_its_request_limits_and_saves_them(rendered):
     assert "max_concurrency" not in rendered["grok_detail_save"]   # a save of it would be refused
 
 
+def test_an_api_detail_modal_shows_the_silence_limit_and_saves_or_clears_it(rendered):
+    assert rendered["api_silence"] == ["900", 1800, None]
+    assert "max_silence_seconds" not in rendered["codex_detail_save"]   # a save of it would be refused
+
+
 def test_the_model_table_merges_the_grok_list_by_claude_model_and_keeps_rows_only_in_one(rendered):
     # codex list: opus, sonnet; grok list: opus, haiku -> opus shares a row, sonnet has no Grok pair, haiku is Grok-only
     assert rendered["map_rows"] == ["gmodel_0=grok-x", "geffort_0=high", "gmodel_1=", "geffort_1=",

@@ -77,7 +77,8 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     codex_model: 'grok-x', codex_reasoning_effort: 'high', live_agents: 0 };
   const codex = { ...grok, id: 'c1', name: 'Codex A', kind: 'codex', auth_mode: 'chatgpt_subscription', plan: 'plus',
     codex_model: null, codex_reasoning_effort: null, max_concurrency: 3, background_max_concurrency: 1 };
-  run(`_lastProfiles = ${JSON.stringify([grok, codex])}`);
+  const api = { ...grok, id: 'a1', name: 'Server', kind: 'api', auth_mode: 'api_key', plan: null, cost_usd_total: null, tokens_total: 0, max_silence_seconds: 900 };
+  run(`_lastProfiles = ${JSON.stringify([grok, codex, api])}`);
 
   const out = {};
   const dayFormat = { day: 'numeric', month: 'short' };
@@ -149,6 +150,18 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   calls.length = 0;
   await run(`saveProfileDetail()`);
   out.codex_detail_save = JSON.parse((calls.find((c) => c.method === 'PATCH') || {}).body || 'null');
+
+  run(`openProfileDetailModal('a1')`);
+  out.api_silence = [String(els.pd_max_silence_input.value)];
+  els.pd_name_input.value = 'Server';
+  responses['/api/profiles/a1'] = { profile: api };
+  for (const typed of ['1800', '']) {
+    run(`openProfileDetailModal('a1')`);
+    els.pd_max_silence_input.value = typed;
+    calls.length = 0;
+    await run(`saveProfileDetail()`);
+    out.api_silence.push(JSON.parse(calls.find((c) => c.method === 'PATCH').body).max_silence_seconds);
+  }
 
   // Every action behind the confirm dialog, refused: the stub answers 404 to all of them.
   delete responses['/api/profiles/c1'];   // an earlier step may have answered for it

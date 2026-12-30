@@ -460,7 +460,7 @@ endpoint refuses the forced one. A refusal is remembered for that profile, so la
 go straight to the model that works. A "prompt is too long" error is never mistaken for a
 refused model.
 
-For a model server you run yourself, four more optional fields in the profile's edit dialog
+For a model server you run yourself, five more optional fields in the profile's edit dialog
 describe its limits:
 
 - **Context window** — the server's window in tokens. Every turn is then sized before it is
@@ -477,6 +477,11 @@ describe its limits:
   reserve the whole reply up front refuse a prompt that would leave no room for it. With a
   context window set, this is also what is kept free for the reply; without it, 32,000
   tokens are.
+- **Max silence** — how many seconds the server may send nothing during a request before the
+  request is given up: 120 when empty, at most 3600. If the answer had not begun, the profile
+  is cooled down as well. A server that takes minutes to read a long prompt needs more, or
+  every new try starts from the beginning. An answer that is not streamed always gets at
+  least ten minutes.
 - **Requests at once** — at most this many requests go to the profile at the same time. One
   more waits up to two minutes for a slot to free, then gets an error saying all slots are
   busy. It is not moved to another account while the server is only busy; if the profile is
@@ -497,7 +502,7 @@ take the profile out of rotation, and the next read that passes puts it back. Th
 profile that can serve is never taken out, and a read that fails while the server is
 answering a request of yours is not counted. Leave the field blank and nothing is sent.
 
-All five fields are empty by default, and an empty field changes nothing.
+All six fields are empty by default, and an empty field changes nothing.
 
 ---
 
