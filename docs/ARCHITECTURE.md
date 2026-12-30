@@ -113,7 +113,8 @@ kind is not verified on the others — this is the project's most repeated defec
   gives open answers `STOP_DRAIN_SECONDS` (`config.py`) to finish, then ends. It leaves
   `daemon-PORT.stopping` for the next one to remove, so that `cu code` waits for that one
   instead of taking the port from it. The launchd
-  job and the systemd unit allow `STOP_TIMEOUT_SECONDS` before they kill it.
+  job and the systemd unit allow `STOP_TIMEOUT_SECONDS` before they kill it. An update does
+  not rewrite those files: `doctor` says when one is from before they had this.
 - `peer_uid.py` — which OS user a loopback client belongs to: `/proc/net/tcp` on Linux,
   libproc on macOS. `daemon.py` asks it on the connection's own thread, before reading the
   request, and only while `Settings.only_my_user` is on. `config.only_my_user()` answers from

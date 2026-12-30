@@ -30,6 +30,12 @@ def test_is_installed_reflects_schtasks_query_exit_code():
         assert backend.is_installed() is True
 
 
+def test_a_registered_task_is_never_out_of_date():
+    # A stop ends the daemon at once here, whatever an older file lacks.
+    with patch.object(backend, "_run", return_value=_ok()):
+        assert backend.outdated_port() is None
+
+
 def test_install_creates_task_and_starts_it():
     calls = []
 

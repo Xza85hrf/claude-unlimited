@@ -125,6 +125,12 @@ def is_installed() -> bool:
     return result.returncode == 0
 
 
+def outdated_port() -> int | None:
+    """Always None: what an older file lacks on macOS and Linux is how to end
+    the daemon gently, and here a stop ends it at once."""
+    return None
+
+
 def _read_pid() -> int | None:
     try:
         return int(PID_FILE.read_text(encoding="utf-8").strip())

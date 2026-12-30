@@ -13,6 +13,7 @@ import plistlib
 import subprocess
 import time
 from pathlib import Path
+from typing import Optional
 
 from .. import self_launch
 from ..config import STOP_TIMEOUT_SECONDS
@@ -82,6 +83,20 @@ def uninstall() -> None:
 
 def is_installed() -> bool:
     return PLIST_PATH.exists()
+
+
+def outdated_port() -> Optional[int]:
+    """The port in a plist that `install` wrote before it set ExitTimeOut, or
+    None. An update leaves the file as it is. Any other difference from what
+    `install` writes can be the user's own change and is not reported."""
+    try:
+        plist = plistlib.loads(PLIST_PATH.read_bytes())
+        command, option, port = plist["ProgramArguments"][-3:]
+        if (command, option) == ("start", "--port") and "ExitTimeOut" not in plist:
+            return int(port)
+    except Exception:
+        pass  # no file, or not one that `install` wrote
+    return None
 
 
 def _is_registered() -> bool:
