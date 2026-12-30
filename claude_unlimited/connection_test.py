@@ -157,11 +157,20 @@ def test_connection(profile_id: str, credential: Optional[str] = None) -> dict:
             "headers": dict(resp.headers)}
 
 
+def _until_it_answers(chunks):
+    """The stream up to the first piece of the model's answer. That is proof
+    enough, and a whole answer can be long: not every provider gets max_tokens."""
+    for chunk in chunks:
+        yield chunk
+        if b"content_block_start" in chunk:
+            return
+
+
 def _test_responses_connection(profile, credential: str, backend, settings) -> dict:
     """A Responses-API Profile (codex, grok, gemini) has no Anthropic-compatible upstream to build a
     proxy.UpstreamRequest for. openai_bridge.run() owns its own HTTP call
     and response translation, so this bypasses proxy.py and upstream.py."""
-    from . import openai_bridge
+    from . import openai_bridge, openai_translate
 
     body = json.dumps({
         "model": "claude-haiku-4-5-20251001",  # Anthropic-shaped on purpose; openai_bridge maps it
@@ -173,15 +182,20 @@ def _test_responses_connection(profile, credential: str, backend, settings) -> d
     try:
         result = openai_bridge.run(profile, credential, body, timeout=TEST_TIMEOUT_SECONDS,
                                    parity=responses_backend.parity_for(backend, settings))
-        raw = b"".join(result.body_chunks)
+        raw = b"".join(_until_it_answers(result.body_chunks))
     except openai_bridge.OpenAIBridgeError as exc:
         raise ConnectionTestError(f"Could not reach {backend.provider} — network error.",
                                   str(exc)) from exc
     elapsed_ms = round((time.monotonic() - started) * 1000)
 
     if result.status == 200:
-        return {"ok": True, "status": result.status, "elapsed_ms": elapsed_ms, "model": TEST_MODEL,
-                "headers": dict(result.headers)}
+        # A stream that began with 200 can still report a failure, such as a
+        # used-up quota.
+        answer = openai_translate.assemble_message_from_sse([raw])
+        if answer["type"] != "error":
+            return {"ok": True, "status": result.status, "elapsed_ms": elapsed_ms, "model": answer["model"],
+                    "headers": dict(result.headers)}
+        raw = json.dumps(answer).encode("utf-8")
 
     message = None
     try:

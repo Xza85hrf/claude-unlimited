@@ -694,6 +694,7 @@ def run(profile: Profile, stored_credential: str, body: bytes,
 
     def _translated_chunks() -> Iterator[bytes]:
         translator = fmt.response_stream()
+        translator.model = served_model   # until the provider names it
         buffer = b""
         terminal_event_seen = False
         try:

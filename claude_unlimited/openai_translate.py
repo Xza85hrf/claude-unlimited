@@ -517,7 +517,7 @@ class ResponseTranslator:
             return
         self._started = True
         response = event.get("response", {})
-        self.model = response.get("model", self.model)
+        self.model = response.get("model") or self.model
         yield self._sse("message_start", {
             "type": "message_start",
             "message": {
