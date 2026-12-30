@@ -95,6 +95,19 @@ def test_an_api_detail_modal_shows_the_silence_limit_and_saves_or_clears_it(rend
     assert "max_silence_seconds" not in rendered["codex_detail_save"]   # a save of it would be refused
 
 
+def test_the_left_out_switch_is_shown_and_saved_for_api_profiles_only(rendered):
+    switch = rendered["note_left_out"]   # [display, is it off]
+    assert switch["codex"] == ["none", True] and switch["api"] == ["", False]
+    assert switch["saved"] == [True, False]
+    assert switch["added"] == [["", True], ["none", None], ["", False]]   # api on, gemini, api off
+
+
+def test_the_left_out_switch_clicks_and_a_new_profile_starts_it_off(rendered):
+    switch = rendered["note_left_out"]
+    assert switch["clicked"] == {"f": [True, True], "pd": [True, True]}   # on, then off again
+    assert switch["reset"] is True
+
+
 def test_the_model_table_merges_the_grok_list_by_claude_model_and_keeps_rows_only_in_one(rendered):
     # codex list: opus, sonnet; grok list: opus, haiku -> opus shares a row, sonnet has no Grok pair, haiku is Grok-only
     assert rendered["map_rows"] == ["gmodel_0=grok-x", "geffort_0=high", "gmodel_1=", "geffort_1=",

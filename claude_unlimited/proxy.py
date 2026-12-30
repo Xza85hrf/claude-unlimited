@@ -205,6 +205,8 @@ def build_upstream_request(
     cap = getattr(profile, "max_output_tokens", None)
     if cap and profile.kind == "api" and _is_messages_path(path) and body:
         body = _cap_max_tokens(body, cap)
+    if profile.note_left_out and profile.kind == "api" and _is_messages_path(path) and body:
+        body = notes_for_left_out(body)
 
     if body is not inbound_body:
         headers["Content-Length"] = str(len(body))
@@ -276,6 +278,82 @@ def _cap_max_tokens(body: bytes, cap: int) -> bytes:
         else:
             del parsed["thinking"]
     return json.dumps(parsed).encode("utf-8")
+
+
+# What a model server may not take. Measured on Ollama 0.40.21: a PDF and a
+# forced tool are dropped with a 200, an image given by URL is refused with a
+# 400. With note_left_out on, each becomes something the model can read. The
+# notes say the content is missing, so the model does not make it up.
+PDF_LEFT_OUT_TEXT = ("[A PDF document was left out of the request: this model is not sent PDFs. Do not make claims "
+                     "about its contents from memory; if it matters, tell the user.]")
+URL_IMAGE_LEFT_OUT_TEXT = ("[An image given by a URL was left out of the request: this model takes only attached "
+                           "images. Do not make claims about its contents from memory; if it matters, tell the user.]")
+
+
+def notes_for_left_out(body: bytes) -> bytes:
+    """`body` with a note in place of each PDF and of each image given by URL,
+    and with a sentence in the system prompt in place of a forced tool. A body
+    that is not JSON, or holds none of these, comes back as it was."""
+    try:
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body
+    if not isinstance(parsed, dict):
+        return body
+    changed = False
+    messages = parsed.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict):
+                changed |= _note_left_out(message.get("content"))
+    choice = parsed.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") in ("tool", "any"):
+        name = choice.pop("name", None)
+        _ask_in_system(parsed, f"Call the {name} tool now." if choice["type"] == "tool"
+                       and isinstance(name, str) and name else "Call one of the tools now.")
+        choice["type"] = "auto"   # what else the choice says stays, e.g. one call at a time
+        changed = True
+    return json.dumps(parsed).encode("utf-8") if changed else body
+
+
+def _note_left_out(blocks) -> bool:
+    """Replaces in place the PDFs and URL images in one content list, those
+    inside a tool result included. Whether it had any."""
+    changed = False
+    for i, block in enumerate(blocks if isinstance(blocks, list) else ()):
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_result":
+            changed |= _note_left_out(block.get("content"))
+            continue
+        source = block.get("source")
+        given_as = source.get("type") if isinstance(source, dict) else None
+        media_type = source.get("media_type") if isinstance(source, dict) else None
+        is_pdf = ((given_as == "base64" and media_type == "application/pdf")
+                  or (given_as == "url" and media_type in (None, "application/pdf")))
+        if block.get("type") == "document" and is_pdf:
+            note = PDF_LEFT_OUT_TEXT
+        elif block.get("type") == "image" and given_as == "url":
+            note = URL_IMAGE_LEFT_OUT_TEXT
+        else:
+            continue
+        replacement = {"type": "text", "text": note}
+        if "cache_control" in block:
+            replacement["cache_control"] = block["cache_control"]
+        blocks[i] = replacement
+        changed = True
+    return changed
+
+
+def _ask_in_system(parsed: dict, sentence: str) -> None:
+    """Appends `sentence` to the request's system prompt, list or string."""
+    system = parsed.get("system")
+    if isinstance(system, list):
+        system.append({"type": "text", "text": sentence})
+    elif isinstance(system, str) and system:
+        parsed["system"] = f"{system}\n\n{sentence}"
+    else:
+        parsed["system"] = sentence
 
 
 def _rewrite_account_uuid(body: bytes, account_uuid: str) -> bytes:

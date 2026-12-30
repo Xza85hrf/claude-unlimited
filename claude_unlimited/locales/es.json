@@ -609,6 +609,8 @@
   "modal.add_profile.leave_fable_sub": "Algunos planes ponen a Fable en su propio reloj semanal. Cuando se agota aquí, toda la sesión —todos los modelos— se muda a otra cuenta, y esta se salta hasta que el límite se reinicie. Desactivado = quedarse; solo las solicitudes de Fable reciben el error de límite del proveedor.",
   "profiles.leave_fable_tag": "Sale al agotar Fable",
   "profiles.leave_fable_tag_title": "Cuando se agota el límite semanal de Fable de este perfil, las sesiones que lo usan se mudan a otra cuenta.",
+  "modal.add_profile.note_left_out_label": "Decirle al modelo qué se dejó fuera",
+  "modal.add_profile.note_left_out_sub": "Para un servidor de modelos que no puede aceptar esto: cada PDF y cada imagen indicada por URL se convierte en una nota corta que dice que se dejó fuera, y una llamada forzada a una herramienta se convierte en una frase en el prompt del sistema.",
   "settings.nav.general": "General",
   "settings.nav.routing": "Enrutamiento",
   "settings.nav.daemon": "Daemon",

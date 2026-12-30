@@ -412,6 +412,7 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False, model
         "max_output_tokens": p.max_output_tokens,
         "max_silence_seconds": p.max_silence_seconds,
         "health_url": p.health_url,
+        "note_left_out": p.note_left_out,
         "max_concurrency": p.max_concurrency,
         "background_max_concurrency": p.background_max_concurrency,
         "token_threshold": p.token_threshold,

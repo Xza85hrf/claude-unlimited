@@ -87,6 +87,8 @@ class ExportedProfile:
     max_output_tokens: Optional[int] = None
     max_silence_seconds: Optional[int] = None
     health_url: Optional[str] = None
+    # The api Profile's "note what was left out" switch. Defaulted alike.
+    note_left_out: bool = False
     max_concurrency: Optional[int] = None
     background_max_concurrency: Optional[int] = None
 
@@ -127,7 +129,7 @@ def build_export_bundle(
                 leave_on_fable_limit=p.leave_on_fable_limit,
                 token_expires_at=p.token_expires_at,
                 context_window=p.context_window, max_output_tokens=p.max_output_tokens,
-                max_silence_seconds=p.max_silence_seconds, health_url=p.health_url,
+                max_silence_seconds=p.max_silence_seconds, health_url=p.health_url, note_left_out=p.note_left_out,
                 max_concurrency=p.max_concurrency, background_max_concurrency=p.background_max_concurrency,
             )))
         payload["profiles"] = exported
@@ -328,6 +330,7 @@ def apply_import(
                         context_window=item.get("context_window"), max_output_tokens=item.get("max_output_tokens"),
                         max_silence_seconds=item.get("max_silence_seconds"),
                         health_url=item.get("health_url"),
+                        note_left_out=item.get("note_left_out") is True,
                         max_concurrency=item.get("max_concurrency"), background_max_concurrency=item.get("background_max_concurrency"),
                         account_uuid=item.get("account_uuid") or existing.account_uuid,
                     )
@@ -353,6 +356,7 @@ def apply_import(
                     context_window=item.get("context_window"), max_output_tokens=item.get("max_output_tokens"),
                     max_silence_seconds=item.get("max_silence_seconds"),
                     health_url=item.get("health_url"),
+                    note_left_out=item.get("note_left_out") is True,
                     max_concurrency=item.get("max_concurrency"), background_max_concurrency=item.get("background_max_concurrency"),
                 )
                 credentials[new_profile.id] = item

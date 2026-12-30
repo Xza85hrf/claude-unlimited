@@ -2419,6 +2419,8 @@ function openProfileDetailModal(profileId) {
   // there and hidden; the value still round-trips untouched.
   document.getElementById('pd_leave_fable_row').style.display = isTokenBudget ? 'none' : '';
   document.getElementById('pd_leave_fable_toggle').classList.toggle('off', !p.leave_on_fable_limit);
+  document.getElementById('pd_note_left_out_row').style.display = isApi ? '' : 'none';
+  document.getElementById('pd_note_left_out_toggle').classList.toggle('off', !p.note_left_out);
   document.getElementById('pd_automatic_sub').textContent = p.automatic ? t('profiles.automatic_on_sub') : t('profiles.automatic_off_sub');
   _pdSelectedTagColor = p.tag_color || null;
   renderDetailTagRow();
@@ -2473,6 +2475,7 @@ async function saveProfileDetail() {
     const rawSilence = document.getElementById('pd_max_silence_input').value.trim();
     payload.max_silence_seconds = rawSilence === '' ? null : Math.round(Number(rawSilence));
     payload.health_url = document.getElementById('pd_health_url_input').value.trim() || null;
+    payload.note_left_out = !document.getElementById('pd_note_left_out_toggle').classList.contains('off');
   }
   if (isApi || isCodex) {
     const rawSlots = document.getElementById('pd_max_concurrency_input').value.trim();
@@ -3889,6 +3892,7 @@ function selectType(type) {
   document.getElementById('f_gemini_credential_wrap').style.display = isGemini ? '' : 'none';
   document.getElementById('f_default_model_wrap').style.display = type === 'api' ? '' : 'none';
   document.getElementById('f_force_model_wrap').style.display = type === 'api' ? '' : 'none';
+  document.getElementById('f_note_left_out_wrap').style.display = type === 'api' ? '' : 'none';
   document.getElementById('f_budget_wrap').style.display = (type === 'api' || isGemini) ? '' : 'none';
   // Shown for both codex sub-choices, since the model mapping is relevant
   // either way, but codexChatgpt's parent (manualPane) stays hidden — that
@@ -3993,6 +3997,7 @@ function openModal() {
   document.getElementById('f_automatic_toggle').classList.remove('off');
   setForcedSubagentsToggle('f', false);
   document.getElementById('f_leave_fable_toggle').classList.add('off');
+  document.getElementById('f_note_left_out_toggle').classList.add('off');
   document.getElementById('advancedBody').classList.add('open');
   document.getElementById('advancedToggle').classList.add('open');
   document.getElementById('importStatus').style.display = 'none';
@@ -4040,6 +4045,7 @@ async function submitProfile() {
     if (budgetRaw) payload.monthly_budget_cap = Number(budgetRaw);
     const tokenThresholdRaw = document.getElementById('f_token_threshold').value.trim();
     if (tokenThresholdRaw) payload.token_threshold = Math.round(Number(tokenThresholdRaw));
+    payload.note_left_out = !document.getElementById('f_note_left_out_toggle').classList.contains('off');
   }
   if (kind === 'codex') {
     payload.auth_mode = 'api_key';
@@ -4741,6 +4747,12 @@ function setForcedSubagentsToggle(prefix, on) {
 // warning block: it only ever moves a session, never pins one.
 ['f', 'pd'].forEach((prefix) => {
   const toggle = document.getElementById(`${prefix}_leave_fable_toggle`);
+  if (!toggle) return;
+  toggle.addEventListener('click', () => toggle.classList.toggle('off'));
+});
+// "Tell the model what was left out" — a plain on/off, off by default.
+['f', 'pd'].forEach((prefix) => {
+  const toggle = document.getElementById(`${prefix}_note_left_out_toggle`);
   if (!toggle) return;
   toggle.addEventListener('click', () => toggle.classList.toggle('off'));
 });

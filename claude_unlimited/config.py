@@ -112,6 +112,12 @@ class Profile:
     # credential; two failed reads in a row cool the Profile down while
     # another can serve (Gateway.record_health). None sends nothing.
     health_url: Optional[str] = None
+    # api kind only, optional: a model server may not take a PDF, an image
+    # given by URL or a tool forced by name (it drops them, or refuses the
+    # request). With this on, a note saying what was left out takes the place
+    # of each PDF and of each such image, and a sentence in the system prompt
+    # asks for the forced tool. OFF by default: the server's own call.
+    note_left_out: bool = False
     # CONCURRENCY_KINDS only, optional: how many requests this Profile is sent
     # at once. One more waits for a slot to free (see Gateway._acquire_slot)
     # and is answered 503 if none does in time.
@@ -405,8 +411,10 @@ def normalize_server_limits(profiles: List[Profile]) -> List[Profile]:
     normalized = []
     for p in profiles:
         window = cap = silence = slots = subagent_slots = None
+        noted = False
         if p.kind == "api":
             window, cap = _positive_int(p.context_window), _positive_int(p.max_output_tokens)
+            noted = p.note_left_out is True
             if window and gpt_windows.declared_window(None, window, cap).budget < gpt_windows.MIN_DECLARED_BUDGET:
                 window = None
             silence = _positive_int(p.max_silence_seconds)
@@ -416,7 +424,7 @@ def normalize_server_limits(profiles: List[Profile]) -> List[Profile]:
             slots, subagent_slots = _positive_int(p.max_concurrency), _positive_int(p.background_max_concurrency)
             if subagent_slots and (not slots or subagent_slots >= slots):
                 subagent_slots = None
-        normalized.append(replace(p, context_window=window, max_output_tokens=cap, max_silence_seconds=silence,
+        normalized.append(replace(p, context_window=window, max_output_tokens=cap, max_silence_seconds=silence, note_left_out=noted,
                                   max_concurrency=slots, background_max_concurrency=subagent_slots,
                                   health_url=_health_url(p) if p.kind == "api" else None))
     return normalized
@@ -507,6 +515,7 @@ def _parse_pool(text: str) -> Pool:
             max_output_tokens=p.get("max_output_tokens"),
             max_silence_seconds=p.get("max_silence_seconds"),
             health_url=p.get("health_url"),
+            note_left_out=p.get("note_left_out") is True,
             max_concurrency=p.get("max_concurrency"),
             background_max_concurrency=p.get("background_max_concurrency"),
             token_threshold=p.get("token_threshold"),

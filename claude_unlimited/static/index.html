@@ -2684,6 +2684,14 @@
           <div class="field-help" data-i18n="modal.add_profile.force_model_help">Every request to this profile uses exactly this model, whatever Claude Code asks for. If both are filled, the forced model is always sent first and the default model is used only when the endpoint refuses the forced one.</div>
         </div>
 
+        <div class="toggle-row" id="f_note_left_out_wrap" style="display:none;">
+          <div class="toggle-row-text">
+            <div class="toggle-row-title" data-i18n="modal.add_profile.note_left_out_label">Tell the model what was left out</div>
+            <div class="toggle-row-sub" data-i18n="modal.add_profile.note_left_out_sub">For a model server that cannot take these: each PDF and each image given by a URL becomes a short note saying it was left out, and a forced tool call becomes a sentence in the system prompt.</div>
+          </div>
+          <div class="toggle off" id="f_note_left_out_toggle"><div class="toggle-knob"></div></div>
+        </div>
+
         <div class="input-row" id="f_codex_model_wrap" style="display:none;">
           <div class="field-group">
             <div class="field-label" data-i18n="modal.add_profile.codex_model_label">Model override</div>
@@ -3201,6 +3209,13 @@
           <div class="field-sub" data-i18n="modal.add_profile.leave_fable_sub">Some plans put Fable on its own weekly clock. When it runs out here, the whole session — every model — moves to another account, and this one is skipped until the limit resets. Off = stay put; only Fable requests get the provider's limit error.</div>
         </div>
         <div class="toggle off" id="pd_leave_fable_toggle"><div class="toggle-knob"></div></div>
+      </div>
+      <div class="field-row" id="pd_note_left_out_row" style="display:none">
+        <div class="field-text">
+          <div class="field-title" data-i18n="modal.add_profile.note_left_out_label">Tell the model what was left out</div>
+          <div class="field-sub" data-i18n="modal.add_profile.note_left_out_sub">For a model server that cannot take these: each PDF and each image given by a URL becomes a short note saying it was left out, and a forced tool call becomes a sentence in the system prompt.</div>
+        </div>
+        <div class="toggle off" id="pd_note_left_out_toggle"><div class="toggle-knob"></div></div>
       </div>
       <div class="field-group">
         <div class="field-label" data-i18n="modal.add_profile.tag_color_label">Tag color</div>

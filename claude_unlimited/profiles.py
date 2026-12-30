@@ -82,13 +82,14 @@ def _validate_effort_for_kind(kind: str, effort: Optional[str]) -> None:
 
 
 def _validate_server_limits(profile: Profile) -> None:
-    """context_window, max_output_tokens and max_silence_seconds describe the
-    model server behind an api Profile's base_url, and a window has to leave the
-    guard a usable input budget once the reply reserve is taken out, or every
-    turn would be refused."""
+    """context_window, max_output_tokens, max_silence_seconds and note_left_out
+    describe the model server behind an api Profile's base_url, and a window has
+    to leave the guard a usable input budget once the reply reserve is taken out,
+    or every turn would be refused."""
     window, cap = profile.context_window, profile.max_output_tokens
-    if profile.kind != "api" and (window is not None or cap is not None or profile.max_silence_seconds is not None):
-        raise ValidationError("context_window, max_output_tokens and max_silence_seconds apply to API profiles only.")
+    if profile.kind != "api" and (window is not None or cap is not None or profile.max_silence_seconds is not None
+                                  or profile.note_left_out):
+        raise ValidationError("context_window, max_output_tokens, max_silence_seconds and note_left_out apply to API profiles only.")
     if window is None:
         return
     info = gpt_windows.declared_window(None, window, cap)
@@ -198,7 +199,7 @@ def _validate_field_types(**changes) -> None:
     _num("background_max_concurrency", kind=int, minimum=1, allow_none=True)
     _num("token_expires_at", kind=int, minimum=0, allow_none=True)
 
-    for key in ("enabled", "automatic", "forced_for_subagents", "leave_on_fable_limit"):
+    for key in ("enabled", "automatic", "forced_for_subagents", "leave_on_fable_limit", "note_left_out"):
         if key in changes and not isinstance(changes[key], bool):
             raise ValidationError(f"{key} must be true or false.")
 
@@ -342,6 +343,7 @@ def create_profile(
     codex_reasoning_effort: Optional[str] = None,
     forced_for_subagents: bool = False,
     leave_on_fable_limit: bool = False,
+    note_left_out: bool = False,
     token_expires_at: Optional[int] = None,
     credential_already_encoded: bool = False,
 ) -> Profile:
@@ -361,6 +363,7 @@ def create_profile(
         codex_model=codex_model, codex_reasoning_effort=codex_reasoning_effort,
         claude_config_dir=claude_config_dir, codex_home=codex_home,
         forced_for_subagents=forced_for_subagents, leave_on_fable_limit=leave_on_fable_limit,
+        note_left_out=note_left_out,
     )
     if priority is not None:
         _validate_field_types(priority=priority)
@@ -410,6 +413,7 @@ def create_profile(
         codex_reasoning_effort=codex_reasoning_effort,
         forced_for_subagents=forced_for_subagents,
         leave_on_fable_limit=leave_on_fable_limit,
+        note_left_out=note_left_out,
         token_expires_at=token_expires_at if kind == "oauth" else None,
     )
     _validate_server_limits(profile)
@@ -600,7 +604,7 @@ def update_profile(profile_id: str, **changes) -> Profile:
         "context_window", "max_output_tokens", "max_silence_seconds", "health_url",
         "max_concurrency", "background_max_concurrency",
         "claude_config_dir", "codex_home", "codex_model", "codex_reasoning_effort",
-        "forced_for_subagents", "leave_on_fable_limit", "token_expires_at",
+        "forced_for_subagents", "leave_on_fable_limit", "note_left_out", "token_expires_at",
     }
     unknown = set(changes) - allowed
     if unknown:

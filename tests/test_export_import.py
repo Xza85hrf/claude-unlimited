@@ -358,6 +358,51 @@ def test_leave_on_fable_limit_survives_an_export_import_round_trip(env):
     assert {p.name: p.leave_on_fable_limit for p in profile_repo.list_profiles()} == {"Leaver": True, "Stayer": False}
 
 
+def test_note_left_out_survives_an_export_import_round_trip(env):
+    noted = profile_repo.create_profile(name="Noted", kind="api", credential="sk-ant-12345678",
+                                        base_url="http://127.0.0.1:11434")
+    profile_repo.update_profile(noted.id, note_left_out=True)
+    profile_repo.create_profile(name="Plain", kind="api", credential="sk-ant-87654321",
+                                base_url="http://127.0.0.1:11435")
+    bundle = _round_trip_bundle()
+    profile_repo.reset_all_profiles()
+    ei.apply_import(ei.import_bundle(bundle, passphrase="hunter22"), import_profiles=True, import_settings=False)
+    assert {p.name: p.note_left_out for p in profile_repo.list_profiles()} == {"Noted": True, "Plain": False}
+
+    profile_repo.update_profile(profile_repo.list_profiles()[0].id, note_left_out=False)
+    ei.apply_import(ei.import_bundle(bundle, passphrase="hunter22"), import_profiles=True,
+                    import_settings=False, conflict_strategy="use_imported")
+    assert {p.name: p.note_left_out for p in profile_repo.list_profiles() if p.name in ("Noted", "Plain")} == {
+        "Noted": True, "Plain": False}
+
+    # "Use imported version" over the account that already holds it, too.
+    matched = profile_repo.create_profile(name="Matched", kind="api", credential="sk-ant-11112222",
+                                          base_url="http://127.0.0.1:11436", account_uuid="u-9")
+    profile_repo.update_profile(matched.id, note_left_out=True)
+    bundle = _round_trip_bundle()
+    profile_repo.update_profile(matched.id, note_left_out=False)
+    ei.apply_import(ei.import_bundle(bundle, passphrase="hunter22"), import_profiles=True,
+                    import_settings=False, conflict_strategy="use_imported")
+    assert next(p for p in profile_repo.list_profiles() if p.account_uuid == "u-9").note_left_out is True
+
+
+@pytest.mark.parametrize("conflict_strategy", ["keep_existing", "use_imported"])
+def test_an_imported_note_left_out_on_another_kind_is_dropped_and_does_not_lock_it(env, conflict_strategy):
+    if conflict_strategy == "use_imported":
+        profile_repo.create_profile(name="Old Claude", kind="oauth", credential="sk-ant-87654321", account_uuid="u1")
+    rows = [
+        {"name": "Claude", "kind": "oauth", "account_uuid": "u1", "credential": "sk-ant-12345678",
+         "note_left_out": True},
+        {**_chatgpt_item("acct-team", _chatgpt_credential("tok-imported")), "note_left_out": True},
+    ]
+    parsed = ei.ParsedBundle(profiles=rows, settings=None, activity=None)
+    ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy=conflict_strategy)
+    profiles = {p.kind: p for p in profile_repo.list_profiles()}
+    assert {kind: getattr(p, "note_left_out", None) for kind, p in profiles.items()} == {"oauth": False, "codex": False}
+    for p in profiles.values():
+        assert profile_repo.update_profile(p.id, name=f"{p.name} renamed").name.endswith("renamed")
+
+
 def _chatgpt_item(account_uuid, credential):
     return {"name": "Imported", "kind": "codex", "base_url": None, "auth_mode": "chatgpt_subscription",
             "priority": 1, "switch_threshold": 98.0, "enabled": True, "automatic": True,

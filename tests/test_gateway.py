@@ -1,3 +1,4 @@
+import base64
 import json
 import time
 import time as real_time
@@ -3012,3 +3013,85 @@ def test_a_successful_refresh_resets_the_failure_backoff(pool_env, monkeypatch):
                         lambda _t: gw_mod.oauth_login.LoginTokens("new", "r2", None))
     assert gw._try_refresh("a", "r") is not None
     assert "a" not in gw._refresh_failure_streak
+
+
+# ---- "Tell the model what was left out": only for the profile that turned it on ----
+
+def test_an_account_that_takes_over_gets_the_request_without_the_notes(pool_env):
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+    body = json.dumps({"model": "m", "system": "hi", "messages": [{"role": "user", "content": [pdf]}],
+                       "tools": [{"name": "t", "input_schema": {"type": "object"}}],
+                       "tool_choice": {"type": "tool", "name": "t"}}).encode()
+    local = Profile(id="a", name="Local", kind="api", priority=1, automatic=True, enabled=True,
+                    base_url="http://127.0.0.1:11434")
+    local.note_left_out = True
+    save_pool(Pool(profiles=[local, Profile(id="b", name="Claude", kind="oauth", priority=2, automatic=True,
+                                            enabled=True)]))
+    sent = []
+
+    def transport(req):
+        sent.append((req.url, req.body))
+        return fake_response(402) if "127.0.0.1" in req.url else fake_response(200)
+
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, body)
+    assert (result.status, result.profile_id, len(sent)) == (200, "b", 2)
+    assert b'"document"' not in sent[0][1] and b"Call the t tool now." in sent[0][1]
+    assert sent[1][1] == body
+
+
+def _pdf_body(extra_text=""):
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                           "data": base64.b64encode(b"%PDF-1.4" + b"x" * 500_000).decode()}}
+    content = ([{"type": "text", "text": extra_text}] if extra_text else []) + [{"type": "text", "text": "read"}, pdf]
+    return json.dumps({"model": "m", "max_tokens": 16384, "messages": [{"role": "user", "content": content}]}).encode()
+
+
+def test_a_pdf_the_switch_leaves_out_does_not_count_against_the_window(pool_env):
+    body = _pdf_body()
+    local = Profile(id="a", name="Local", kind="api", priority=1, automatic=True, enabled=True,
+                    base_url="http://127.0.0.1:11434", context_window=131072, max_output_tokens=16384)
+    local.note_left_out = True
+    save_pool(Pool(profiles=[local]))
+    sent = []
+
+    def transport(req):
+        sent.append(req)
+        return fake_response(200, body=b"answer")
+
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, body)
+    assert (result.status, len(sent)) == (200, 1)
+    assert b'"document"' not in sent[0].body and b"A PDF document was left out" in sent[0].body
+    assert len(sent[0].body) < 1000
+
+
+def test_the_prompt_too_long_size_is_the_body_the_noted_account_gets(pool_env):
+    body = _pdf_body("x" * 90_000)
+    local = Profile(id="a", name="Local", kind="api", priority=1, automatic=True, enabled=True,
+                    base_url="http://127.0.0.1:11434", context_window=32768, max_output_tokens=4096)
+    local.note_left_out = True
+    save_pool(Pool(profiles=[local]))
+    sent = []
+    result = Gateway(transport=lambda req: sent.append(req) or fake_response(200)).handle(
+        "POST", "/v1/messages", {}, body)
+
+    original = gateway_module.gpt_windows.estimate_input_tokens(body, json.loads(body))
+    assert (result.status, result.error, sent) == (400, "request_exceeds_every_window", [])
+    actual, maximum = int(result.error_detail.split()[4]), int(result.error_detail.split()[7])
+    assert maximum == 27033 and maximum < actual < original
+
+
+def test_a_noted_profile_sizes_a_body_under_the_floor_when_its_notes_make_it_longer(pool_env):
+    image = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+    body = {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": ""}, image]}]}
+    base = len(json.dumps(body, separators=(",", ":")).encode())
+    body["messages"][0]["content"][0]["text"] = "x" * (28_380 - base)
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    assert 28_000 < len(raw) < 28_404   # under the floor for 16,384 tokens with 4,096 for the reply
+    local = Profile(id="a", name="Local", kind="api", priority=1, automatic=True, enabled=True,
+                    base_url="http://127.0.0.1:11434", context_window=16384, max_output_tokens=4096)
+    local.note_left_out = True
+    save_pool(Pool(profiles=[local]))
+    sent = []
+    result = Gateway(transport=lambda req: sent.append(req) or fake_response(200)).handle(
+        "POST", "/v1/messages", {}, raw)
+    assert (result.status, result.error, sent) == (400, "request_exceeds_every_window", [])
