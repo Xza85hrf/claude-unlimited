@@ -586,6 +586,66 @@ def test_leave_on_fable_limit_must_be_a_bool(fake_store):
         profiles.update_profile(a.id, leave_on_fable_limit="yes")
 
 
+# ---- "tell the model what was left out" (api profiles) --------------------
+
+def test_note_left_out_is_off_by_default_and_round_trips(fake_store):
+    a = profiles.create_profile(name="Local", kind="api", credential="sk-ant-12345678",
+                                base_url="http://127.0.0.1:11434")
+    assert getattr(a, "note_left_out", None) is False   # off by default
+
+    assert profiles.update_profile(a.id, note_left_out=True).note_left_out is True
+    assert profiles.list_profiles()[0].note_left_out is True
+    assert profiles.update_profile(a.id, note_left_out=False).note_left_out is False
+
+
+def test_note_left_out_must_be_a_bool(fake_store):
+    a = profiles.create_profile(name="Local", kind="api", credential="sk-ant-12345678",
+                                base_url="http://127.0.0.1:11434")
+    with pytest.raises(profiles.ValidationError, match="must be true or false"):
+        profiles.update_profile(a.id, note_left_out="yes")
+
+
+def test_note_left_out_applies_to_api_profiles_only(fake_store):
+    from claude_unlimited.connectors import CONNECTORS
+    assert {kind for kind, spec in CONNECTORS.items() if "note_left_out" in spec.profile_fields} == {"api"}
+    a = profiles.create_profile(name="Claude", kind="oauth", credential="sk-ant-oat01-123", account_uuid="u-1")
+    with pytest.raises(profiles.ValidationError, match="note_left_out apply to API profiles only"):
+        profiles.update_profile(a.id, note_left_out=True)
+    assert profiles.update_profile(a.id, note_left_out=False).note_left_out is False
+
+
+def test_a_hand_edited_note_left_out_that_is_not_true_reads_as_off(fake_store):
+    import json
+    from claude_unlimited import config
+    a = profiles.create_profile(name="Local", kind="api", credential="sk-ant-12345678",
+                                base_url="http://127.0.0.1:11434")
+    raw = json.loads(config.CONFIG_FILE.read_text())
+    raw["profiles"][0]["note_left_out"] = "yes"
+    config.CONFIG_FILE.write_text(json.dumps(raw))
+    assert profiles.list_profiles()[0].note_left_out is False
+    raw["profiles"][0]["note_left_out"] = True
+    config.CONFIG_FILE.write_text(json.dumps(raw))
+    assert profiles.list_profiles()[0].note_left_out is True
+
+
+@pytest.mark.parametrize("kind", ["oauth", "codex"])
+def test_a_hand_edited_note_left_out_on_another_kind_does_not_lock_it(fake_store, kind):
+    import json
+    from claude_unlimited import config
+    if kind == "oauth":
+        profiles.create_profile(name="Claude", kind=kind, credential="sk-ant-12345678", account_uuid="u-1")
+    else:
+        profiles.create_profile(name="GPT", kind=kind, credential="tok-12345678",
+                                auth_mode="chatgpt_subscription", account_uuid="u-1")
+    raw = json.loads(config.CONFIG_FILE.read_text())
+    raw["profiles"][0]["note_left_out"] = True
+    config.CONFIG_FILE.write_text(json.dumps(raw))
+    loaded = profiles.list_profiles()[0]
+    assert profiles.update_profile(loaded.id, name="Renamed").name == "Renamed"
+    saved = json.loads(config.CONFIG_FILE.read_text())["profiles"][0]
+    assert saved["note_left_out"] is False
+
+
 def test_removing_login_artifacts_never_deletes_outside_our_accounts_roots(fake_store, tmp_path):
     # config.json is hand-editable and read back unvalidated, so the delete
     # re-checks the path itself rather than trusting what was stored.

@@ -605,6 +605,8 @@
   "modal.add_profile.leave_fable_sub": "Unele planuri țin Fable pe propriul lui ceas săptămânal. Când se consumă aici, toată sesiunea — toate modelele — se mută pe alt cont, iar acesta e sărit până când limita se resetează. Oprit = rămâne pe loc; doar cererile Fable primesc eroarea de limită a furnizorului.",
   "profiles.leave_fable_tag": "Pleacă la limita Fable",
   "profiles.leave_fable_tag_title": "Când limita săptămânală Fable a acestui profil s-a consumat, sesiunile de pe el se mută pe alt cont.",
+  "modal.add_profile.note_left_out_label": "Spune-i modelului ce a fost lăsat afară",
+  "modal.add_profile.note_left_out_sub": "Pentru un server de modele care nu poate prelua acestea: fiecare PDF și fiecare imagine dată printr-un URL devin o notă scurtă că a fost lăsată afară, iar un apel forțat de unealtă devine o propoziție în promptul de sistem.",
   "settings.nav.general": "General",
   "settings.nav.routing": "Rutare",
   "settings.nav.daemon": "Daemon",

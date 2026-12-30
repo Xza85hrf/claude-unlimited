@@ -37,7 +37,8 @@ from . import profiles as profile_repo
 from .config import Pool, Profile, load_pool
 from .observation import AuthInvalid, BudgetUnavailable, ModelWindow, ProviderUnavailable, QuotaExhausted, ShortRateLimit, Unknown, UsageSnapshot, classify
 from .proxy import (REQUEST_TOO_LARGE_STATUS, RequestTooLarge, build_upstream_request, check_request_size,
-                    filter_response_headers, goes_past_anthropic, max_request_bytes, request_model, rewrite_model, retry_without_rejected_thinking)
+                    filter_response_headers, goes_past_anthropic, max_request_bytes, notes_for_left_out,
+                    request_model, rewrite_model, retry_without_rejected_thinking)
 from .router import (
     PoolSnapshot,
     ProfileRuntime,
@@ -634,10 +635,12 @@ class RequestGuard:
     """The per-request capacity guard's verdict for ONE request (docs/adr
     0009): the pure `fit` router.py filters on, plus what the gateway needs
     to explain it — each sized Profile's resolved window for this request's
-    model. None (see _request_guard) means the body is under the byte floor
-    and nothing was sized."""
+    model and the input size that Profile is sent (smaller with note_left_out).
+    None (see _request_guard) means the body is under the byte floor and
+    nothing was sized."""
     fit: RequestFit
     windows: dict  # profile_id -> gpt_windows.WindowInfo, sized Profiles only
+    estimates: dict  # profile_id -> estimated input tokens of the body it receives
 
 
 def _declared_window(profile: Profile, requested: Optional[str]) -> "gpt_windows.WindowInfo":
@@ -653,7 +656,9 @@ def _request_guard(body: bytes, parsed: Optional[dict], pool: Pool) -> Optional[
     gpt_windows.certainly_fits_bytes cannot exceed any of their budgets, so
     the common case parses nothing and returns None — which is also the
     answer for a pool with nothing to size, and for anything that is not a
-    /v1/messages turn (the caller's check).
+    /v1/messages turn (the caller's check). A note_left_out Profile whose
+    notes would rewrite a block is sized even under that floor, because the
+    rewritten body can be longer than the inbound one.
     Stage 2 reuses the shared parse when the caller already has one, and
     parses otherwise; an unparsable body is sized from its bytes alone,
     which only ever over-estimates and so only ever excludes the Profiles
@@ -672,14 +677,19 @@ def _request_guard(body: bytes, parsed: Optional[dict], pool: Pool) -> Optional[
         floors = [responses_backend.for_profile(p).certainly_fits_bytes for p in codex]
         floors += [gpt_windows.certainly_fits_bytes(_declared_window(p, None).budget) for p in declared]
         if len(body) < min(floors):
-            return None
+            rewritten = any(getattr(p, "note_left_out", False) for p in declared) and (
+                b'"application/pdf"' in body or b'"url"' in body or b'"tool_choice"' in body)
+            if not rewritten:
+                return None
         if parsed is None:
             parsed = _parsed_request(body)
         estimate = gpt_windows.estimate_input_tokens(body, parsed)
         requested = _requested_model(parsed)
         parity_rows: dict = {}   # backend kind -> its normalized parity list (None if broken)
         windows: dict = {}
+        estimates: dict = {}
         over = set()
+        noted_estimate = None
         for profile in codex:
             backend = responses_backend.for_profile(profile)
             if backend.kind not in parity_rows:
@@ -697,15 +707,25 @@ def _request_guard(body: bytes, parsed: Optional[dict], pool: Pool) -> Optional[
             info = backend.window_for(model, getattr(profile, "auth_mode", None),
                                       getattr(profile, "base_url", None))
             windows[profile.id] = info
+            estimates[profile.id] = estimate
             if estimate > info.budget:
                 over.add(profile.id)
         for profile in declared:
             info = _declared_window(profile, requested)
             windows[profile.id] = info
-            if estimate > info.budget:
+            if getattr(profile, "note_left_out", False):
+                if noted_estimate is None:
+                    noted_body = notes_for_left_out(body)
+                    noted_estimate = (estimate if noted_body == body else
+                                      gpt_windows.estimate_input_tokens(noted_body, _parsed_request(noted_body)))
+                estimate_for = noted_estimate
+            else:
+                estimate_for = estimate
+            estimates[profile.id] = estimate_for
+            if estimate_for > info.budget:
                 over.add(profile.id)
         return RequestGuard(fit=RequestFit(estimated_tokens=estimate, over_capacity=frozenset(over)),
-                            windows=windows)
+                            windows=windows, estimates=estimates)
     except Exception:
         return None
 
@@ -3563,7 +3583,8 @@ class Gateway:
         envelope, wording byte-exact to what Claude Code's reactive
         compaction parses (gpt_windows.prompt_too_long_message). The limit
         quoted is the largest budget among the accounts this request was
-        allowed to use, so the client compacts by a real gap."""
+        allowed to use, so the client compacts by a real gap; the size quoted
+        is the body such an account receives (see note_left_out)."""
         if forced_profile_id is not None:
             considered = [forced_profile_id]
         elif self._manual_profile_id is not None and self._manual_profile_id in guard.windows:
@@ -3575,7 +3596,9 @@ class Gateway:
         if not budgets:
             budgets = [info.budget for info in guard.windows.values()] or [gpt_windows.MIN_BUDGET]
         maximum = max(budgets)
-        estimate = guard.fit.estimated_tokens
+        at_max = [pid for pid in considered if pid in guard.windows and guard.windows[pid].budget == maximum]
+        estimate = max((guard.estimates.get(pid, guard.fit.estimated_tokens) for pid in at_max),
+                       default=guard.fit.estimated_tokens)
         message = gpt_windows.prompt_too_long_message(estimate, maximum)
 
         key = (forced_profile_id, branch)

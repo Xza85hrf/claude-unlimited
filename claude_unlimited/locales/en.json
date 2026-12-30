@@ -605,6 +605,8 @@
   "modal.add_profile.leave_fable_sub": "Some plans put Fable on its own weekly clock. When it runs out here, the whole session — every model — moves to another account, and this one is skipped until the limit resets. Off = stay put; only Fable requests get the provider's limit error.",
   "profiles.leave_fable_tag": "Leaves on Fable limit",
   "profiles.leave_fable_tag_title": "When this profile's Fable weekly limit is spent, sessions on it move to another account.",
+  "modal.add_profile.note_left_out_label": "Tell the model what was left out",
+  "modal.add_profile.note_left_out_sub": "For a model server that cannot take these: each PDF and each image given by a URL becomes a short note saying it was left out, and a forced tool call becomes a sentence in the system prompt.",
   "settings.nav.general": "General",
   "settings.nav.routing": "Routing",
   "settings.nav.daemon": "Daemon",

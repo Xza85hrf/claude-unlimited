@@ -460,6 +460,12 @@ endpoint refuses the forced one. A refusal is remembered for that profile, so la
 go straight to the model that works. A "prompt is too long" error is never mistaken for a
 refused model.
 
+Some model servers cannot take a PDF, an image given by a URL, or a forced tool call: they
+drop it without a word or refuse the request. Turn on **Tell the model what was left out** on
+the API profile (off by default) and each PDF and each such image goes to that profile as a
+short note saying it was left out, and a forced tool call as a sentence in the system prompt.
+Leave it off for a server that reads them, such as Anthropic's own API.
+
 For a model server you run yourself, four more optional fields in the profile's edit dialog
 describe its limits:
 

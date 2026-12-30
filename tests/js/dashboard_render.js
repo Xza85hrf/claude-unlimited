@@ -14,16 +14,18 @@ function makeEl(id) {
   const classes = new Set();
   const base = {
     id, dataset: {}, style: { setProperty() {} }, textContent: '', innerHTML: '', value: '',
-    firstChild: { textContent: '' }, children: [],
+    firstChild: { textContent: '' }, children: [], handlers: {},
     classList: {
       add: (c) => classes.add(c), remove: (c) => classes.delete(c),
       toggle: (c, on) => { (on === undefined ? !classes.has(c) : on) ? classes.add(c) : classes.delete(c); },
       contains: (c) => classes.has(c),
     },
-    addEventListener() {}, setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    addEventListener(type, handler) { this.handlers[type] = handler; },
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
     querySelector: () => makeEl('q'), querySelectorAll: () => [], appendChild() {}, remove() {},
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
-    replaceChildren() {}, closest: () => null, focus() {}, click() {},
+    replaceChildren() {}, closest: () => null, focus() {},
+    click() { if (this.handlers.click) this.handlers.click(); },
   };
   return base;
 }
@@ -149,6 +151,46 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   calls.length = 0;
   await run(`saveProfileDetail()`);
   out.codex_detail_save = JSON.parse((calls.find((c) => c.method === 'PATCH') || {}).body || 'null');
+
+  // "Tell the model what was left out": an API profile's switch in the edit dialog, then in Add profile.
+  const local = { ...key, id: 'a1', name: 'Local', kind: 'api', note_left_out: true };
+  const noteRow = () => [els.pd_note_left_out_row?.style.display, els.pd_note_left_out_toggle?.classList.contains('off')];
+  const sentBy = async (code, method) => {
+    calls.length = 0;
+    await run(code);
+    return JSON.parse(calls.find((c) => c.method === method)?.body || '{}').note_left_out;
+  };
+  out.note_left_out = { codex: noteRow() };
+  run(`_lastProfiles = ${JSON.stringify([grok, codex, local])}`);
+  run(`openProfileDetailModal('a1')`);
+  els.pd_name_input.value = 'Local';
+  out.note_left_out.api = noteRow();
+  out.note_left_out.saved = [await sentBy('saveProfileDetail()', 'PATCH')];
+  document.getElementById('pd_note_left_out_toggle').classList.add('off');
+  out.note_left_out.saved.push(await sentBy('saveProfileDetail()', 'PATCH'));
+  const added = document.getElementById('f_note_left_out_toggle').classList;
+  out.note_left_out.added = [];
+  for (const type of ['api', 'gemini']) {
+    run(`selectType('${type}')`);
+    added.remove('off');
+    out.note_left_out.added.push([els.f_note_left_out_wrap?.style.display, await sentBy('submitProfile()', 'POST')]);
+  }
+  added.add('off');
+  run(`selectType('api')`);
+  out.note_left_out.added.push([els.f_note_left_out_wrap?.style.display, await sentBy('submitProfile()', 'POST')]);
+  out.note_left_out.clicked = {};
+  for (const prefix of ['f', 'pd']) {
+    const toggle = document.getElementById(`${prefix}_note_left_out_toggle`);
+    toggle.classList.add('off');
+    toggle.click();
+    const on = !toggle.classList.contains('off');
+    toggle.click();
+    out.note_left_out.clicked[prefix] = [on, toggle.classList.contains('off')];
+  }
+  document.getElementById('f_note_left_out_toggle').classList.remove('off');
+  run('openModal()');
+  out.note_left_out.reset = document.getElementById('f_note_left_out_toggle').classList.contains('off');
+  run(`_lastProfiles = ${JSON.stringify([grok, codex])}`);
 
   // Every action behind the confirm dialog, refused: the stub answers 404 to all of them.
   delete responses['/api/profiles/c1'];   // an earlier step may have answered for it

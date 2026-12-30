@@ -605,6 +605,8 @@
   "modal.add_profile.leave_fable_sub": "Manche Tarife führen Fable auf einer eigenen Wochenuhr. Ist es hier aufgebraucht, zieht die ganze Sitzung — jedes Modell — auf ein anderes Konto um, und dieses wird übersprungen, bis das Limit zurückgesetzt wird. Aus = bleiben; nur Fable-Anfragen bekommen den Limit-Fehler des Anbieters.",
   "profiles.leave_fable_tag": "Geht bei Fable-Limit",
   "profiles.leave_fable_tag_title": "Ist das wöchentliche Fable-Limit dieses Profils aufgebraucht, ziehen Sitzungen darauf auf ein anderes Konto um.",
+  "modal.add_profile.note_left_out_label": "Dem Modell sagen, was ausgelassen wurde",
+  "modal.add_profile.note_left_out_sub": "Für einen Modellserver, der diese nicht annehmen kann: Aus jedem PDF und jedem per URL angegebenen Bild wird ein kurzer Hinweis, dass es ausgelassen wurde, und aus einem erzwungenen Werkzeugaufruf ein Satz im System-Prompt.",
   "settings.nav.general": "Allgemein",
   "settings.nav.routing": "Routing",
   "settings.nav.daemon": "Daemon",

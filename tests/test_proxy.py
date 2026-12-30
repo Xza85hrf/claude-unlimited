@@ -525,3 +525,119 @@ def test_cookies_proxy_credentials_and_our_own_marker_stay_here():
     for profile in (oauth_profile(), api_profile(base_url="https://gateway.example")):
         sent = build_upstream_request(profile, "sk-key-0001", "POST", "/v1/messages", {**ours, **theirs}, b"{}").headers
         assert not set(ours) & set(sent) and theirs.items() <= sent.items()
+
+
+# ---- "Tell the model what was left out" (note_left_out) --------------------
+
+_PDF = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+_URL_IMAGE = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+_BASE64_IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+_TOOL = {"name": "get_time", "description": "the time", "input_schema": {"type": "object", "properties": {}}}
+
+
+def _left_out():
+    p = api_profile(base_url="http://127.0.0.1:11434")
+    p.note_left_out = True
+    return p
+
+
+def _sent(profile, body, path="/v1/messages"):
+    return json.loads(build_upstream_request(profile, "k", "POST", path, {}, body).body)
+
+
+def _texts(blocks):
+    return [block["text"] for block in blocks if block["type"] == "text"]
+
+
+def test_off_by_default_a_pdf_a_url_image_and_a_forced_tool_go_out_as_they_are():
+    body = _body(messages=[{"role": "user", "content": [_PDF, _URL_IMAGE]}], tools=[_TOOL],
+                 tool_choice={"type": "tool", "name": "get_time"})
+    req = build_upstream_request(api_profile(base_url="http://127.0.0.1:11434"), "k", "POST", "/v1/messages", {}, body)
+    assert req.body == body
+
+
+@pytest.mark.parametrize("in_a_tool_result", [False, True])
+def test_a_pdf_becomes_a_note_that_says_it_was_left_out(in_a_tool_result):
+    pdf = {"type": "tool_result", "tool_use_id": "t1", "content": [_PDF]} if in_a_tool_result else _PDF
+    body = _body(system="Be brief.", messages=[{"role": "user", "content": [{"type": "text", "text": "read this"}, pdf]}])
+    sent = _sent(_left_out(), body)
+    blocks = sent["messages"][0]["content"]
+    assert blocks[0] == {"type": "text", "text": "read this"} and sent["system"] == "Be brief."
+    note = blocks[1]["content"][0] if in_a_tool_result else blocks[1]
+    assert note["type"] == "text" and "PDF" in note["text"] and "left out" in note["text"]
+
+
+def test_a_url_image_becomes_a_note_and_attached_images_stay():
+    mark = {"type": "ephemeral"}
+    body = _body(messages=[{"role": "user", "content": [{**_URL_IMAGE, "cache_control": mark}, _BASE64_IMAGE]}])
+    blocks = _sent(_left_out(), body)["messages"][0]["content"]
+    assert blocks[0]["type"] == "text" and "URL" in blocks[0]["text"] and "left out" in blocks[0]["text"]
+    assert blocks[0]["cache_control"] == mark
+    assert blocks[1] == _BASE64_IMAGE
+
+
+def test_a_pdf_by_url_becomes_a_note_and_plain_text_documents_stay():
+    by_url = {"type": "document", "source": {"type": "url", "url": "https://example.com/a.pdf"}}
+    text = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "the notes"}}
+    base64_text = {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": "aGVsbG8="}}
+    blocks = _sent(_left_out(), _body(messages=[{"role": "user", "content": [by_url, text, base64_text]}]))[
+        "messages"][0]["content"]
+    assert blocks[0]["type"] == "text" and "PDF" in blocks[0]["text"]
+    assert blocks[1:] == [text, base64_text]
+
+
+@pytest.mark.parametrize("forced", [{"type": "tool", "name": "get_time"}, {"type": "any"}])
+def test_a_forced_tool_becomes_a_sentence_in_the_system_prompt(forced):
+    body = _body(system=[{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}],
+                 messages=[{"role": "user", "content": "hi"}], tools=[_TOOL], tool_choice=forced)
+    sent = _sent(_left_out(), body)
+    assert sent["tool_choice"] == {"type": "auto"} and sent["tools"] == [_TOOL]
+    assert sent["system"][0] == {"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}
+    sentence = sent["system"][1]["text"]
+    assert "tool" in sentence and ("get_time" in sentence) == (forced["type"] == "tool")
+
+
+def test_a_string_or_missing_system_prompt_takes_the_sentence_too():
+    choice = {"type": "tool", "name": "get_time"}
+    as_string = _sent(_left_out(), _body(system="Be brief.", messages=[], tools=[_TOOL], tool_choice=choice))
+    assert as_string["system"] == "Be brief.\n\nCall the get_time tool now."
+    without = _sent(_left_out(), _body(messages=[], tools=[_TOOL], tool_choice=choice))
+    assert without["system"] == "Call the get_time tool now."
+
+
+def test_a_forced_tool_keeps_the_rest_of_its_choice():
+    body = _body(messages=[], tools=[_TOOL],
+                 tool_choice={"type": "tool", "name": "get_time", "disable_parallel_tool_use": True})
+    assert _sent(_left_out(), body)["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+
+
+@pytest.mark.parametrize("choice", [{"type": "auto"}, {"type": "none"}, {"type": "auto", "disable_parallel_tool_use": True}])
+def test_a_tool_choice_that_is_not_forced_is_left_alone(choice):
+    body = _body(messages=[{"role": "user", "content": "hi"}], tools=[_TOOL], tool_choice=choice)
+    assert build_upstream_request(_left_out(), "k", "POST", "/v1/messages", {}, body).body == body
+
+
+def test_only_an_api_profile_that_turned_it_on_is_rewritten():
+    body = _body(messages=[{"role": "user", "content": [_PDF]}], tools=[_TOOL], tool_choice={"type": "tool", "name": "get_time"})
+    oauth = oauth_profile()
+    oauth.note_left_out = True
+    for profile, rewritten in ((oauth, False), (_left_out(), True)):
+        assert (build_upstream_request(profile, "k", "POST", "/v1/messages", {}, body).body != body) is rewritten
+
+
+def test_a_body_that_is_not_json_or_not_for_a_turn_comes_back_as_it_was():
+    p = _left_out()
+    assert build_upstream_request(p, "k", "POST", "/v1/messages", {}, b"not json").body == b"not json"
+    body = _body(messages=[{"role": "user", "content": [_PDF]}])
+    assert build_upstream_request(p, "k", "POST", "/v1/messages/count_tokens", {}, body).body == body
+
+
+def test_the_length_of_a_rewritten_body_is_sent_and_an_untouched_one_is_not_rebuilt():
+    changed = build_upstream_request(_left_out(), "k", "POST", "/v1/messages", {},
+                                     _body(messages=[{"role": "user", "content": [_PDF]}]))
+    assert changed.headers["Content-Length"] == str(len(changed.body))
+    for untouched in (json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                                 separators=(",", ":")).encode(), b'{"model":"m"}',
+                      b'{"model":"m","messages":"hi"}', b'{"model":"m","messages":5}',
+                      b'{"model":"m","messages":[1,{},{"content":"hi"},{"content":["x"]}]}'):
+        assert build_upstream_request(_left_out(), "k", "POST", "/v1/messages", {}, untouched).body == untouched

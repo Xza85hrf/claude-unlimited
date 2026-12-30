@@ -286,6 +286,24 @@ def test_leave_on_fable_limit_is_on_the_wire_for_every_kind_and_settable(running
     assert [(p["name"], p["leave_on_fable_limit"]) for p in body["profiles"]] == [("Key", False), ("GPT", False)]
 
 
+def test_note_left_out_is_on_the_wire_and_settable(running_server):
+    base, token = running_server
+    headers = {"X-CSRF-Token": token, "Content-Type": "application/json"}
+    form = {"kind": "api", "credential": "sk-ant-api-12345678", "switch_threshold": 98, "automatic": True,
+            "auth_mode": "api_key", "priority": 1, "forced_for_subagents": False, "leave_on_fable_limit": False}
+    status, body = _request(f"{base}/api/profiles", "POST", {**form, "name": "Plain"}, headers=headers)
+    assert (status, body["profile"]["note_left_out"]) == (201, False)
+    plain_id = body["profile"]["id"]
+    status, body = _request(f"{base}/api/profiles", "POST", {**form, "name": "Noted", "priority": 2,
+                                                            "note_left_out": True}, headers=headers)
+    assert (status, body["profile"]["note_left_out"]) == (201, True)
+
+    status, body = _request(f"{base}/api/profiles/{plain_id}", "PATCH", {"note_left_out": True}, headers=headers)
+    assert (status, body["profile"]["note_left_out"]) == (200, True)
+    status, body = _request(f"{base}/api/profiles")
+    assert [(p["name"], p["note_left_out"]) for p in body["profiles"]] == [("Plain", True), ("Noted", True)]
+
+
 def test_presence_needs_csrf_and_marks_the_user_active(running_server, monkeypatch, tmp_path):
     import claude_unlimited.usage_probe as usage_probe
     scheduler = usage_probe.Scheduler(state_file=tmp_path / "ups.json")
