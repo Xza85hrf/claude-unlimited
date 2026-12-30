@@ -145,7 +145,9 @@ kind is not verified on the others — this is the project's most repeated defec
    request and one answer. The same goes for a rejected credential, a rate limit or a 5xx
    from an API-key, Codex, Grok or Gemini Profile, unless the provider asks for a wait of
    under ten seconds. With no other Profile free, the provider's own answer is relayed.
-7. The body streams back untouched while a tee counts tokens for the usage history.
+7. The body streams back untouched while a tee counts tokens for the usage history. A
+   stream the provider breaks off gets an `error` event added at its end, and a JSON body cut
+   short is answered with an error status instead of its first half.
 
 The `codex` CLI's own requests (`cu codex`) take a separate route, `/codex/v1`, with
 their own pointer, so they never move the account Claude Code is on.
