@@ -270,7 +270,7 @@ def test_a_changed_setting_is_one_activity_line_in_the_words_of_the_page(running
 
 def test_every_value_of_every_setting_can_be_logged(running_server):
     """A name or a choice without a text would only be a line that is missing."""
-    from claude_unlimited import config, i18n
+    from claude_unlimited import activity, config, i18n
 
     base, token, _ = running_server
     choices = {"update_mode": config.UPDATE_MODES, "eco_tier": config.ECO_TIERS, "speech_level": config.SPEECH_LEVELS,
@@ -284,7 +284,9 @@ def test_every_value_of_every_setting_can_be_logged(running_server):
             assert (status, body["settings"][field]) == (200, value)
             assert len(_logged(base)) - lines == changes, f"{field}: {value}"
     config.update_settings(only_my_user=True)
-    assert _logged(base)[-1] == ("Setting changed: Only my user account", "on")
+    # Read here and not over HTTP: where no lookup of the user exists (Windows), the daemon now refuses everyone.
+    last = activity.list_events()[0]
+    assert (last.text, last.meta) == ("Setting changed: Only my user account", "on")
 
 
 def test_settings_changed_together_get_a_line_each_and_a_refused_change_none(running_server):
