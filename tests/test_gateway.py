@@ -2342,6 +2342,23 @@ def test_a_test_can_never_write_the_users_real_config(monkeypatch):
         config.save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth")]))
 
 
+def test_the_paths_a_late_thread_sees_are_not_the_users():
+    """What stands in config when monkeypatch is undone, asked in a process of
+    its own that starts with a home directory like the user's."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = "import conftest, claude_unlimited.config as config; print(conftest.SUITE_HOME, config.CONFIG_FILE, sep='\\n')"
+    here = Path(__file__).parent
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=True,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join((str(here), str(here.parent)))})
+    home, config_file = run.stdout.splitlines()
+    assert home != os.environ["HOME"]
+    assert Path(config_file) == Path(home) / ".claude-unlimited" / "config.json"
+
+
 # ---- "everything is out of capacity" is said once, and says what it means --
 
 def _exhausted_pool_gateway(monkeypatch, percent=99.0):
