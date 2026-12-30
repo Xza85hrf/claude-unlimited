@@ -158,7 +158,7 @@
   /* ---- shell ---- */
   /* Bottom padding clears the fixed support pill, which would otherwise
      overlap whatever content ends the page (the Overview heatmap). */
-  .main { flex: 1; padding: 24px 30px 24px; position: relative; z-index: 1; display: flex; justify-content: center; }
+  .main { flex: 1; min-width: 0; padding: 24px 30px 24px; position: relative; z-index: 1; display: flex; justify-content: center; }
   .main-inner { max-width: 1180px; width: 100%; min-width: 0; }
   .view[style*="display:none"] { display: none; }
 
@@ -869,7 +869,7 @@
   .filter-chip .dot { width: 6px; height: 6px; border-radius: 50%; }
   .filter-chip.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
 
-  .table { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+  .table { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 14px; overflow-x: auto; overflow-y: hidden; }
   .table-head { display: grid; grid-template-columns: 30px 1.8fr 1.2fr 1.2fr 110px 76px 90px; gap: 12px; padding: 12px 18px;
                 font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-faint);
                 border-bottom: 1px solid var(--border); }
@@ -877,6 +877,13 @@
          padding: 14px 18px; border-bottom: 1px solid var(--border-soft); animation: fade-up 350ms ease-out both;
          box-shadow: inset 3px 0 0 transparent; transition: box-shadow 250ms ease; }
   .row.has-tag { box-shadow: inset 3px 0 0 var(--tag-color); }
+  /* The card is narrower than the columns need here. Below 499px the tighter ones
+     run into each other as well, so the table scrolls inside its card. */
+  @media (max-width: 761px) {
+    .table-head, .table .row { min-width: 499px; gap: 8px; padding-left: 10px; padding-right: 10px; overflow-wrap: anywhere;
+                               grid-template-columns: 24px 1.8fr 1.1fr 1.1fr 92px 64px 64px; }
+    .table .used-now-pill { white-space: normal; }
+  }
   .row:last-child { border-bottom: none; }
   .row.dim { opacity: 0.55; }
   .row.drag-over { border-top: 2px solid var(--accent); }
@@ -972,7 +979,7 @@
   /* In the narrow right-hand column a 1.5fr/1fr split leaves each chart
      ~160-250px, too tight for the tokens bars and the model-split legend.
      Stack them instead; the column width already constrains them. */
-  .col-activity .usage-grid { grid-template-columns: 1fr; }
+  .col-activity .usage-grid { grid-template-columns: minmax(0, 1fr); }
   .chart-card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
   .chart-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
   .chart-title { font-size: var(--fs-micro); font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-faint); }
@@ -1095,6 +1102,23 @@
                     font-family: ui-monospace, "SF Mono", Menlo, monospace; }
   .confirm-hint { font-size: var(--fs-micro); color: var(--text-faint); margin-top: 6px; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+  @media (max-width: 761px) { .modal .seg-row { flex-wrap: wrap; } }
+
+  /* ---- phone width ---- */
+  /* Nothing may be wider than the page: a panel clips what sticks out of it,
+     so a button there could not be reached at all. */
+  @media (max-width: 640px) {
+    .main { padding-left: 16px; padding-right: 16px; }
+    .stat-strip { grid-template-columns: 1fr; }
+    .topbar, .filter-chips, .topbar .seg-row, .cmd-row .code-row, .chart-head, #importPane .check-row { flex-wrap: wrap; }
+    .modal .seg-row .seg-btn { flex-basis: auto; white-space: normal; }
+    .modal .field-label { overflow-wrap: anywhere; }
+    #importPane .btn { flex-basis: 100%; justify-content: center; }
+    .topbar-actions, .cmd-row .code-row code { flex-shrink: 1; }
+    .activity-text, .cmd-row .code-row code { white-space: normal; overflow-wrap: anywhere; }
+    .model-name { flex-basis: 45%; }
+    [data-view-panel="help"] .model-map-table { display: block; overflow-x: auto; }
+  }
 </style>
 </head>
 <body>
@@ -1225,7 +1249,7 @@
         <div class="cost-row" id="costRow"><div class="empty" data-i18n="empty.loading">Loading…</div></div>
       </div>
 
-      <div class="col-activity" style="flex:1 1 320px;min-width:280px;">
+      <div class="col-activity" style="flex:1 1 320px;min-width:min(280px, 100%);">
         <div class="panel-title" data-i18n="panel.activity_log">Activity log</div>
         <div class="activity-panel" id="activityPreview"><div class="empty" data-i18n="empty.loading">Loading…</div></div>
 
