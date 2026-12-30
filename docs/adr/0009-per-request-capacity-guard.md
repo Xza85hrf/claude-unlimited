@@ -55,7 +55,8 @@ its backend cannot hold.** Concretely:
 * **Estimate** (`gpt_windows.estimate_input_tokens`): stage 1 is free — a body
   under 673,200 bytes cannot exceed the smallest budget at 3 bytes/token, so
   nothing is parsed; stage 2 reuses the request's one parse, subtracts image
-  base64 (a screenshot is ~1.6K tokens, not 460K), and counts
+  base64 (a screenshot is ~1.6K tokens, not 460K), also inside a tool
+  result, and counts
   `ceil(text_bytes / 3) + 1,600 per image + 2,000`. `/3` is the
   "err toward excluding codex" margin. An unparsable body is sized from its
   bytes alone, which only over-estimates. Any failure inside the guard

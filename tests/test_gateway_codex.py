@@ -1279,6 +1279,14 @@ def test_an_unparsable_oversized_body_is_still_sized_and_kept_off_codex(pool_env
     assert served == []
 
 
+def test_count_tokens_charges_an_image_its_tiles_not_its_base64(pool_env):
+    """1.4 MB of base64 came back as 350,000 tokens, more than the window."""
+    save_pool(Pool(profiles=[_codex_profile(priority=1)]))
+    result = Gateway().handle("POST", "/v1/messages/count_tokens", {}, _image_body())
+    counted = _json.loads(b"".join(result.body_chunks))["input_tokens"]
+    assert _gw.IMAGE_TOKENS < counted < _gw.IMAGE_TOKENS + 100
+
+
 def test_count_tokens_is_never_refused_by_the_guard(pool_env, monkeypatch):
     """Only a real turn is sized: codex answers count_tokens locally whatever
     the body size."""

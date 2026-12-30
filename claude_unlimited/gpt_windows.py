@@ -191,15 +191,30 @@ IMAGE_TOKENS = 1_600
 # per-item overhead.
 FIXED_OVERHEAD = 2_000
 
+
 def certainly_fits_bytes(budget: int) -> int:
     """Stage 1, the cheap short-circuit: a body under this many bytes cannot
     exceed `budget` even at BYTES_PER_TOKEN, so nothing is parsed. Exact
     because estimate_input_tokens() never exceeds
-    ceil(len(body) / BYTES_PER_TOKEN) + FIXED_OVERHEAD (see the per-image cap)."""
+    ceil(len(body) / BYTES_PER_TOKEN) + FIXED_OVERHEAD (see image_charge)."""
     return max(0, (budget - FIXED_OVERHEAD) * int(BYTES_PER_TOKEN))
 
 
 CERTAINLY_FITS_BYTES = certainly_fits_bytes(MIN_BUDGET)
+
+
+def _image_blocks(content):
+    """The image blocks of a content list, including those inside a tool
+    result or inside a document made of blocks."""
+    for block in content if isinstance(content, list) else ():
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "image":
+            yield block
+        elif block.get("type") == "tool_result":
+            yield from _image_blocks(block.get("content"))
+        elif block.get("type") == "document" and isinstance(block.get("source"), dict):
+            yield from _image_blocks(block["source"].get("content"))
 
 
 def _image_base64_lengths(parsed: Optional[dict]) -> list[int]:
@@ -211,12 +226,7 @@ def _image_base64_lengths(parsed: Optional[dict]) -> list[int]:
     if not isinstance(messages, list):
         return out
     for message in messages:
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "image":
-                continue
+        for block in _image_blocks(message.get("content") if isinstance(message, dict) else None):
             source = block.get("source")
             data = source.get("data") if isinstance(source, dict) else None
             if isinstance(source, dict) and source.get("type") == "base64" and isinstance(data, str):
@@ -226,19 +236,24 @@ def _image_base64_lengths(parsed: Optional[dict]) -> list[int]:
     return out
 
 
+def image_charge(parsed: Optional[dict], bytes_per_token: float = BYTES_PER_TOKEN) -> tuple[int, int]:
+    """(base64 bytes that are not text, tokens those images cost instead).
+
+    Per image: the flat tile charge, capped at what its own bytes would have
+    counted for, which keeps an estimate monotone in body size and makes
+    CERTAINLY_FITS_BYTES exact."""
+    images = _image_base64_lengths(parsed)
+    return sum(images), sum(min(IMAGE_TOKENS, math.ceil(n / bytes_per_token)) for n in images)
+
+
 def estimate_input_tokens(body: bytes, parsed: Optional[dict]) -> int:
     """Conservative (high) estimate of the input tokens `body` becomes on an
     OpenAI backend. `parsed` is the shared parse of the same body, or None
     when it could not be parsed — then nothing is subtracted, so an
     unparsable body only ever over-estimates, which excludes codex, never
     an Anthropic account (those are never sized here at all)."""
-    total = len(body)
-    images = _image_base64_lengths(parsed)
-    text_bytes = max(0, total - sum(images))
-    # Per image: the flat tile charge, capped at what its own bytes would
-    # have counted for — keeps the estimate monotone in body size and makes
-    # CERTAINLY_FITS_BYTES exact.
-    image_tokens = sum(min(IMAGE_TOKENS, math.ceil(n / BYTES_PER_TOKEN)) for n in images)
+    image_bytes, image_tokens = image_charge(parsed)
+    text_bytes = max(0, len(body) - image_bytes)
     return math.ceil(text_bytes / BYTES_PER_TOKEN) + image_tokens + FIXED_OVERHEAD
 
 
