@@ -78,6 +78,38 @@ def test_sse_keeps_the_cache_write_split_from_message_start(final_split):
     assert capture.usage == {**final, "cache_creation": final_split or first_split}
 
 
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+def test_sse_with_crlf_captures_final_usage_and_forwards_original_chunks(chunk_size):
+    body = (
+        b'event: message_start\r\n'
+        b'data: {"type":"message_start","message":{"model":"test-model",'
+        b'"usage":{"input_tokens":10,"output_tokens":1}}}\r\n\r\n'
+        b'event: message_delta\r\n'
+        b'data: {"type":"message_delta","usage":{"input_tokens":10,"output_tokens":7}}\r\n\r\n'
+    )
+    chunks = list(_chunks_of(body, chunk_size))
+    capture = usage_tracking.UsageCapture()
+
+    assert list(capture.wrap(iter(chunks), "text/event-stream")) == chunks
+    assert capture.model == "test-model"
+    assert capture.usage == {"input_tokens": 10, "output_tokens": 7}
+
+
+@pytest.mark.parametrize("bad", [b'{broken', b'{"type":"ping","text":"\xff"}', b'"hi"'],
+                         ids=["not_json", "not_utf8", "not_an_object"])
+def test_an_unreadable_event_does_not_lose_the_events_after_it(bad):
+    body = REAL_SHAPED_SSE.replace(b"event: ping", b"data: " + bad + b"\n\nevent: ping", 1)
+    capture = usage_tracking.UsageCapture()
+    assert list(capture.wrap(iter([body]), "text/event-stream")) == [body]
+    assert capture.usage["output_tokens"] == 10
+
+
+def test_the_content_type_of_a_stream_is_read_in_any_letter_case():
+    capture = usage_tracking.UsageCapture()
+    list(capture.wrap(iter([REAL_SHAPED_SSE]), "Text/Event-Stream; charset=UTF-8"))
+    assert capture.usage["output_tokens"] == 10
+
+
 def test_sse_with_only_message_start_has_provisional_usage():
     only_start = REAL_SHAPED_SSE.split(b"event: content_block_start")[0]
     capture = usage_tracking.UsageCapture()

@@ -50,7 +50,7 @@ class UsageCapture:
         self._json_buffer_capped = False
 
     def wrap(self, chunks: Iterator[bytes], content_type: Optional[str]) -> Iterator[bytes]:
-        is_sse = "text/event-stream" in (content_type or "")
+        is_sse = "text/event-stream" in (content_type or "").lower()
         for chunk in chunks:
             try:
                 if is_sse:
@@ -69,10 +69,13 @@ class UsageCapture:
     # ---- SSE (streaming) ----
 
     def _feed_sse(self, chunk: bytes) -> None:
-        self._sse_buffer += chunk
+        self._sse_buffer = (self._sse_buffer + chunk).replace(b"\r\n", b"\n")
         while b"\n\n" in self._sse_buffer:
             event_block, self._sse_buffer = self._sse_buffer.split(b"\n\n", 1)
-            self._parse_sse_event(event_block)
+            try:
+                self._parse_sse_event(event_block)
+            except Exception:
+                pass  # an event that cannot be read must not lose the ones after it
 
     def _parse_sse_event(self, block: bytes) -> None:
         data_lines = [line[len(b"data:"):].strip() for line in block.split(b"\n") if line.startswith(b"data:")]
