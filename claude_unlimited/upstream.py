@@ -86,13 +86,16 @@ def open_connection(scheme: str, host: str, port, timeout: float) -> http.client
 
 
 def send(req: UpstreamRequest, timeout: Optional[float] = None) -> UpstreamResponse:
-    """`timeout` is how long the provider may stay silent; without one it
-    depends on whether the request asked for a stream."""
+    """`timeout` is how long the provider may stay silent; without one it is
+    the Profile's own limit, or depends on whether the request asked for a
+    stream. That limit never shortens the wait for an answer that comes whole."""
     parts = urlsplit(req.url)
     if timeout is None:
         whole_answer = (req.method == "POST" and parts.path.rstrip("/").endswith("/v1/messages")
                         and not _ASKS_FOR_STREAM.search(req.body or b""))
-        timeout = WHOLE_ANSWER_TIMEOUT_SECONDS if whole_answer else DEFAULT_TIMEOUT_SECONDS
+        timeout = req.max_silence or DEFAULT_TIMEOUT_SECONDS
+        if whole_answer:
+            timeout = max(timeout, WHOLE_ANSWER_TIMEOUT_SECONDS)
     plaintext = parts.scheme == "http" and getattr(req, "allow_http", False)
     if parts.scheme != "https" and not plaintext:
         raise ValueError(

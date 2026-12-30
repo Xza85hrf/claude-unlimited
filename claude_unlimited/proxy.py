@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -138,6 +138,8 @@ class UpstreamRequest:
     # Plain http may be used. Only an API profile's own Base URL qualifies
     # (net_scope); an OAuth request always goes to Anthropic over https.
     allow_http: bool = False
+    # An api Profile's max_silence_seconds; None for the limits in upstream.py.
+    max_silence: Optional[int] = None
 
 
 def resolve_base_url(profile: Profile) -> str:
@@ -220,7 +222,7 @@ def build_upstream_request(
     if query:
         url += f"?{query}"
     return UpstreamRequest(url=url, method=method, headers=headers, body=body,
-                           allow_http=profile.kind == "api")
+                           allow_http=profile.kind == "api", max_silence=profile.max_silence_seconds)
 
 
 def _inject_output_effort(body: bytes, effort: str) -> bytes:
@@ -514,4 +516,4 @@ def retry_without_rejected_thinking(
     body = json.dumps(parsed).encode("utf-8")
     headers = {k: v for k, v in req.headers.items() if k.lower() != "content-length"}
     headers["Content-Length"] = str(len(body))
-    return UpstreamRequest(url=req.url, method=req.method, headers=headers, body=body)
+    return replace(req, headers=headers, body=body)

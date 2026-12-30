@@ -16,7 +16,7 @@ from typing import Optional
 from . import activity, connectors, credential_text, gemini_models, gpt_windows, grok_models, net_scope, oauth_credential, openai_credential, secret_store, unsaved_credentials
 from .openai_models import upgrade_reasoning_effort
 from . import config as config_module
-from .config import CONCURRENCY_KINDS, CONFIG_LOCK, Profile, load_pool, save_pool
+from .config import CONCURRENCY_KINDS, CONFIG_LOCK, SILENCE_SECONDS_MAX, Profile, load_pool, save_pool
 
 # Derived from connectors.py, so a kind's name is registered in exactly one
 # place. The per-kind auth_mode check lives in validate_auth_mode() below.
@@ -82,13 +82,13 @@ def _validate_effort_for_kind(kind: str, effort: Optional[str]) -> None:
 
 
 def _validate_server_limits(profile: Profile) -> None:
-    """context_window and max_output_tokens describe the model server behind
-    an api Profile's base_url, and a window has to leave the guard a usable
-    input budget once the reply reserve is taken out, or every turn would
-    be refused."""
+    """context_window, max_output_tokens and max_silence_seconds describe the
+    model server behind an api Profile's base_url, and a window has to leave the
+    guard a usable input budget once the reply reserve is taken out, or every
+    turn would be refused."""
     window, cap = profile.context_window, profile.max_output_tokens
-    if profile.kind != "api" and (window is not None or cap is not None):
-        raise ValidationError("context_window and max_output_tokens apply to API profiles only.")
+    if profile.kind != "api" and (window is not None or cap is not None or profile.max_silence_seconds is not None):
+        raise ValidationError("context_window, max_output_tokens and max_silence_seconds apply to API profiles only.")
     if window is None:
         return
     info = gpt_windows.declared_window(None, window, cap)
@@ -193,6 +193,7 @@ def _validate_field_types(**changes) -> None:
     _num("monthly_budget_cap", kind=(int, float), minimum=0, allow_none=True)
     _num("context_window", kind=int, minimum=1, allow_none=True)
     _num("max_output_tokens", kind=int, minimum=1, allow_none=True)
+    _num("max_silence_seconds", kind=int, minimum=1, maximum=SILENCE_SECONDS_MAX, allow_none=True)
     _num("max_concurrency", kind=int, minimum=1, allow_none=True)
     _num("background_max_concurrency", kind=int, minimum=1, allow_none=True)
     _num("token_expires_at", kind=int, minimum=0, allow_none=True)
@@ -325,6 +326,7 @@ def create_profile(
     monthly_budget_cap: Optional[float] = None,
     context_window: Optional[int] = None,
     max_output_tokens: Optional[int] = None,
+    max_silence_seconds: Optional[int] = None,
     health_url: Optional[str] = None,
     max_concurrency: Optional[int] = None,
     background_max_concurrency: Optional[int] = None,
@@ -352,7 +354,8 @@ def create_profile(
     _validate_field_types(
         switch_threshold=switch_threshold, token_threshold=token_threshold,
         monthly_budget_cap=monthly_budget_cap, context_window=context_window,
-        max_output_tokens=max_output_tokens, health_url=health_url, automatic=automatic,
+        max_output_tokens=max_output_tokens, max_silence_seconds=max_silence_seconds, health_url=health_url,
+        automatic=automatic,
         max_concurrency=max_concurrency, background_max_concurrency=background_max_concurrency,
         default_model=default_model, force_model=force_model, tag_color=tag_color, plan=plan,
         codex_model=codex_model, codex_reasoning_effort=codex_reasoning_effort,
@@ -393,6 +396,7 @@ def create_profile(
         monthly_budget_cap=monthly_budget_cap,
         context_window=context_window,
         max_output_tokens=max_output_tokens,
+        max_silence_seconds=max_silence_seconds,
         health_url=health_url,
         max_concurrency=max_concurrency,
         background_max_concurrency=background_max_concurrency,
@@ -593,7 +597,7 @@ def update_profile(profile_id: str, **changes) -> Profile:
     allowed = {
         "name", "priority", "switch_threshold", "enabled", "automatic",
         "default_model", "force_model", "monthly_budget_cap", "token_threshold", "tag_color", "base_url", "auth_mode", "plan",
-        "context_window", "max_output_tokens", "health_url",
+        "context_window", "max_output_tokens", "max_silence_seconds", "health_url",
         "max_concurrency", "background_max_concurrency",
         "claude_config_dir", "codex_home", "codex_model", "codex_reasoning_effort",
         "forced_for_subagents", "leave_on_fable_limit", "token_expires_at",

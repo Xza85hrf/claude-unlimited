@@ -14,6 +14,22 @@ from claude_unlimited.proxy import UpstreamRequest
     ("GET", "/v1/models", b"", 120),
 ], ids=["no-stream-field", "stream-false", "stream-only-in-a-text", "stream", "stream-with-a-space", "count-tokens", "get"])
 def test_an_answer_that_comes_whole_is_waited_for_longer(monkeypatch, method, path, body, seconds):
+    assert _waits(monkeypatch, method, path, body) == seconds
+    assert _waits(monkeypatch, method, path, body, timeout=5) == 5
+
+
+@pytest.mark.parametrize("path,body,limit,seconds", [
+    ("/v1/messages", b'{"stream":true}', 900, 900),
+    ("/v1/messages", b'{"stream":true}', 30, 30),
+    ("/v1/messages/count_tokens", b"{}", 900, 900),
+    ("/v1/messages", b"{}", 900, 900),
+    ("/v1/messages", b"{}", 30, 600),   # nothing comes before the whole answer is written
+])
+def test_a_profile_sets_how_long_its_server_may_be_silent(monkeypatch, path, body, limit, seconds):
+    assert _waits(monkeypatch, "POST", path, body, max_silence=limit) == seconds
+
+
+def _waits(monkeypatch, method, path, body, timeout=None, **fields):
     class Opened(Exception):
         pass
 
@@ -21,10 +37,7 @@ def test_an_answer_that_comes_whole_is_waited_for_longer(monkeypatch, method, pa
         raise Opened(timeout)
 
     monkeypatch.setattr(upstream, "open_connection", open_connection)
-    req = UpstreamRequest(url=f"https://api.example.com{path}", method=method, headers={}, body=body)
+    req = UpstreamRequest(url=f"https://api.example.com{path}", method=method, headers={}, body=body, **fields)
     with pytest.raises(Opened) as opened:
-        upstream.send(req)
-    assert opened.value.args == (seconds,)
-    with pytest.raises(Opened) as opened:
-        upstream.send(req, timeout=5)
-    assert opened.value.args == (5,)
+        upstream.send(req, timeout)
+    return opened.value.args[0]

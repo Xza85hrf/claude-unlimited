@@ -1001,7 +1001,8 @@ class Gateway:
         # (real traffic or usage_probe) — so a background check can skip an
         # account real traffic already refreshed.
         self._usage_observed_at: dict[str, float] = {}
-        # Monotonic time each Profile's current in-flight streak began. A
+        # Monotonic time each Profile's current in-flight streak began, plus
+        # its max_silence_seconds: it may be quiet for that much longer. A
         # request that never drains — a client that abandons the stream, or an
         # upstream connection that hangs open — would otherwise leave its
         # Profile in _in_flight forever, pinning "Used now" and wedging the
@@ -1767,7 +1768,7 @@ class Gateway:
             attempt.profile_id, attempt.slot, attempt.connection = profile.id, slot, None
             with self._lock:
                 self._in_flight.add(profile.id)
-                self._in_flight_since.setdefault(profile.id, time.monotonic())
+                self._in_flight_since.setdefault(profile.id, time.monotonic() + (profile.max_silence_seconds or 0))
 
             try:
                 try:
@@ -4265,7 +4266,8 @@ class Gateway:
     # openai_bridge.DEFAULT_TIMEOUT_SECONDS for codex), and a live request
     # does only a few of them between two moments of progress. Only when two
     # or more of those each take nearly their whole timeout can a live
-    # request be quiet for longer than this.
+    # request be quiet for longer than this. An api Profile's own
+    # max_silence_seconds comes on top.
     _SLOT_IDLE_SECONDS = 600.0
     # How often a waiter wakes to see whether its client has left, or its
     # Profile was edited or cooled down.
@@ -4302,7 +4304,8 @@ class Gateway:
                     return None, "changed"
                 now = time.monotonic()
                 held = self._slots.setdefault(profile.id, {})
-                for token in [t for t, (last, _) in held.items() if now - last > self._SLOT_IDLE_SECONDS]:
+                idle_seconds = self._SLOT_IDLE_SECONDS + (profile.max_silence_seconds or 0)
+                for token in [t for t, (last, _) in held.items() if now - last > idle_seconds]:
                     del held[token]
                 subagents = sum(1 for _, sub in held.values() if sub)
                 if len(held) < limit and (subagent_limit is None or subagents < subagent_limit):

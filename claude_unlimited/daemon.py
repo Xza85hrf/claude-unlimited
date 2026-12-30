@@ -410,6 +410,7 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False, model
         "monthly_budget_cap": p.monthly_budget_cap,
         "context_window": p.context_window,
         "max_output_tokens": p.max_output_tokens,
+        "max_silence_seconds": p.max_silence_seconds,
         "health_url": p.health_url,
         "max_concurrency": p.max_concurrency,
         "background_max_concurrency": p.background_max_concurrency,

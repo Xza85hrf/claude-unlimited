@@ -85,6 +85,7 @@ class ExportedProfile:
     # The model server's limits (api kind). Defaulted so older bundles import.
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
+    max_silence_seconds: Optional[int] = None
     health_url: Optional[str] = None
     max_concurrency: Optional[int] = None
     background_max_concurrency: Optional[int] = None
@@ -125,7 +126,8 @@ def build_export_bundle(
                 forced_for_subagents=p.forced_for_subagents,
                 leave_on_fable_limit=p.leave_on_fable_limit,
                 token_expires_at=p.token_expires_at,
-                context_window=p.context_window, max_output_tokens=p.max_output_tokens, health_url=p.health_url,
+                context_window=p.context_window, max_output_tokens=p.max_output_tokens,
+                max_silence_seconds=p.max_silence_seconds, health_url=p.health_url,
                 max_concurrency=p.max_concurrency, background_max_concurrency=p.background_max_concurrency,
             )))
         payload["profiles"] = exported
@@ -324,6 +326,7 @@ def apply_import(
                         leave_on_fable_limit=item.get("leave_on_fable_limit") is True,
                         token_expires_at=item.get("token_expires_at") if isinstance(item.get("token_expires_at"), int) else None,
                         context_window=item.get("context_window"), max_output_tokens=item.get("max_output_tokens"),
+                        max_silence_seconds=item.get("max_silence_seconds"),
                         health_url=item.get("health_url"),
                         max_concurrency=item.get("max_concurrency"), background_max_concurrency=item.get("background_max_concurrency"),
                         account_uuid=item.get("account_uuid") or existing.account_uuid,
@@ -348,6 +351,7 @@ def apply_import(
                     leave_on_fable_limit=item.get("leave_on_fable_limit") is True,
                         token_expires_at=item.get("token_expires_at") if isinstance(item.get("token_expires_at"), int) else None,
                     context_window=item.get("context_window"), max_output_tokens=item.get("max_output_tokens"),
+                    max_silence_seconds=item.get("max_silence_seconds"),
                     health_url=item.get("health_url"),
                     max_concurrency=item.get("max_concurrency"), background_max_concurrency=item.get("background_max_concurrency"),
                 )
