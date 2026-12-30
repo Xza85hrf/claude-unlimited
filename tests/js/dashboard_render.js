@@ -374,7 +374,7 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     ['stats', 'loadStats', '_statsRange', 'statsBody'], ['summary', 'loadUsageSummary', '_usageRange', 'costRow']]) {
     const url = (r) => `/api/usage/${page}?range=${r}`;
     const answer = (r, cost) => ({ range: r, totals: { cost_usd: cost }, daily_totals: [], daily_totals_by_profile: [],
-      profile_colors: {}, profile_names: {}, model_split: [], hourly_histogram: [], cost_by_profile: { k1: cost } });
+      profile_colors: {}, profile_names: {}, model_split: [], project_split: [], hourly_histogram: [], cost_by_profile: { k1: cost } });
     const show = (r) => run(`${range} = '${r}'; ${load}()`);
     const seen = () => ({ text: text(run(`_lastLiveHtml.${body} || ''`)), busy: document.getElementById(body).attrs['aria-busy'] });
     const got = out.periods[page] = {};

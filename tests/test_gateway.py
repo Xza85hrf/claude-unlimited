@@ -3183,21 +3183,24 @@ def test_an_http_error_answer_to_the_second_request_is_the_one_the_client_gets(p
     closed, sent, said = [], [], []
 
     class Connection:
+        def __init__(self, request):
+            self.request = request
+
         def close(self):
-            closed.append(1)
+            closed.append(self.request)
 
     def transport(req):
         sent.append(json.loads(req.body))
         if b'"image"' in req.body:
-            return UpstreamResponse(400, {}, iter([_json_error(_LOCAL_SAYS)]), Connection())
-        return UpstreamResponse(status, {}, iter([_json_error(message)]), Connection())
+            return UpstreamResponse(400, {}, iter([_json_error(_LOCAL_SAYS)]), Connection(1))
+        return UpstreamResponse(status, {}, iter([_json_error(message)]), Connection(2))
 
     monkeypatch.setattr("claude_unlimited.gateway.activity.record",
                         lambda category, text, meta=None: said.append(text))
     save_pool(Pool(profiles=[_local_api()]))
     result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, _image_turn())
     assert (result.status, b"".join(result.body_chunks), len(sent)) == (status, _json_error(message), 2)
-    assert closed == [1]   # the first answer is closed once the second one answers
+    assert closed.count(1) == 1 and closed[0] == 1   # the first answer is closed once the second one answers
     assert any("images left out" in text for text in said)
 
 
