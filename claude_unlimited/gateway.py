@@ -1380,7 +1380,7 @@ class Gateway:
     def handle(self, method: str, path: str, headers: dict, body: bytes,
                forced_profile_id: Optional[str] = None,
                distribute: bool = False,
-               client_gone: Optional[threading.Event] = None) -> GatewayResult:
+               client_gone: Optional[threading.Event] = None, query: str = "") -> GatewayResult:
         """forced_profile_id (see session_tokens.py) pins this ONE request
         to exactly that Profile — set by a `claude-unlimited code --profile`
         terminal session, and scoped to it alone: unlike force_active()
@@ -1393,7 +1393,8 @@ class Gateway:
         avoiding."""
         attempt = _Attempt()
         try:
-            return self._route(attempt, method, path, headers, body, forced_profile_id, distribute, client_gone)
+            return self._route(attempt, method, path, headers, body, forced_profile_id, distribute, client_gone,
+                               query)
         except BaseException:
             # A bug, and it should surface as one — but not while keeping the
             # Profile's in-flight slot, its concurrency slot and the upstream
@@ -1410,7 +1411,7 @@ class Gateway:
 
     def _route(self, attempt: _Attempt, method: str, path: str, headers: dict, body: bytes,
                forced_profile_id: Optional[str], distribute: bool,
-               client_gone: Optional[threading.Event]) -> GatewayResult:
+               client_gone: Optional[threading.Event], query: str) -> GatewayResult:
         """handle()'s rotation loop. Notes in `attempt` what each attempt
         takes, for handle() to give back if an exception leaves this."""
         now = datetime.now(timezone.utc)
@@ -1737,7 +1738,7 @@ class Gateway:
             claude_effort = openai_models.claude_effort_for(request_model(eco_body), pool.settings.model_parity)
             try:
                 upstream_req = build_upstream_request(profile, credential, method, path, headers, eco_body,
-                                                      claude_effort=claude_effort)
+                                                      claude_effort=claude_effort, query=query)
             except ValueError:
                 # A structurally invalid inbound request (e.g. over the body
                 # size cap) — no Profile can serve this; retrying the next
@@ -1919,7 +1920,7 @@ class Gateway:
                     self._remember_rejected_model(profile, request_model(eco_body))
                     retried = self._maybe_retry_with_default_model(
                         profile, credential, method, path, headers, eco_body, now,
-                        parity=pool.settings.model_parity)
+                        parity=pool.settings.model_parity, query=query)
                     if retried is not None:
                         resp.connection.close()  # the first attempt's response is being discarded
                         resp, observation = retried
@@ -3424,7 +3425,8 @@ class Gateway:
         return rewrite_model(body, profile.default_model)
 
     def _maybe_retry_with_default_model(self, profile: Profile, credential: str, method: str, path: str,
-                                          headers: dict, body: bytes, now: datetime, *, parity=None):
+                                          headers: dict, body: bytes, now: datetime, *, parity=None,
+                                          query: str = ""):
         """Retries ONCE against profile.default_model instead of whatever
         model the client actually asked for — called only when the first
         attempt already failed with a status in _MODEL_FALLBACK_STATUS_CODES
@@ -3452,7 +3454,7 @@ class Gateway:
         retry_effort = openai_models.claude_effort_for(profile.default_model, parity)
         try:
             retry_req = build_upstream_request(profile, credential, method, path, headers, retry_body,
-                                               claude_effort=retry_effort)
+                                               claude_effort=retry_effort, query=query)
         except ValueError:
             return None
         try:

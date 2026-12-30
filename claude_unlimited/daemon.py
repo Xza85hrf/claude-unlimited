@@ -1927,7 +1927,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return _gateway.handle(method, path, inbound_headers, body,
                                    forced_profile_id=grant.forced_profile_id,
                                    distribute=grant.distribute,
-                                   client_gone=client_gone)
+                                   client_gone=client_gone, query=urlparse(self.path).query)
 
         if _wants_event_stream(method, path, body):
             self._serve_with_keepalive(serve)

@@ -2405,6 +2405,22 @@ def test_a_rejected_model_is_only_looked_up_once(pool_env):
     assert sent[2:] == ["local-model-1"]                    # no wasted round trip
 
 
+def test_the_retry_with_the_default_model_keeps_the_query(pool_env):
+    save_pool(Pool(profiles=[Profile(id="a", name="Local", kind="api", priority=1, automatic=True,
+                                     enabled=True, base_url="https://gw.example",
+                                     default_model="small-model")]))
+    sent = []
+
+    def transport(req):
+        sent.append((req.url, json.loads(req.body)["model"]))
+        return fake_response(200 if len(sent) == 2 else 404, body=b'{"error":{"message":"Model not found"}}')
+
+    body = json.dumps({"model": "big-model", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}).encode()
+    assert Gateway(transport=transport).handle("POST", "/v1/messages", {}, body, query="beta=true").status == 200
+    assert sent == [("https://gw.example/v1/messages?beta=true", "big-model"),
+                    ("https://gw.example/v1/messages?beta=true", "small-model")]
+
+
 @pytest.mark.parametrize("status", [403, 404])
 def test_a_server_that_cannot_count_tokens_keeps_the_model_that_was_asked_for(pool_env, status):
     """It refuses /count_tokens for every model. That says nothing about the
