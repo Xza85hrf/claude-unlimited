@@ -376,6 +376,7 @@
   "panel.usage.range_caption_1y": "Ultimul an · toate profilurile combinate",
   "toast.session_refreshing": "Se reîncarcă Dashboard-ul…",
   "toast.session_refreshing_sub": "Daemon-ul a repornit de când s-a încărcat această pagină — se reconectează acum.",
+  "error.unreadable_answer": "Răspunsul daemonului nu a putut fi citit (HTTP {status}).",
   "nav.help": "Ajutor",
   "rail.support": "Susține acest proiect",
   "support.label": "Susține",

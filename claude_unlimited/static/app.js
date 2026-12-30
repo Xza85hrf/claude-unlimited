@@ -145,6 +145,26 @@ function setLiveHtml(el, html, onRendered) {
   return true;
 }
 
+// Which rows a list shows, by element id: the filter they were read with.
+const _listShows = {};
+
+function listLoaded(el, filter = '') {
+  _listShows[el.id] = filter;
+  delete el.dataset.refreshError;
+}
+
+// A refresh that failed takes nothing away: the error stands above the rows
+// that are there. False when there are none, or they are of another filter.
+function keepRows(el, error, filter = '') {
+  if (_listShows[el.id] === filter) {
+    el.dataset.refreshError = error;
+    return true;
+  }
+  delete _listShows[el.id];
+  delete el.dataset.refreshError;
+  return false;
+}
+
 // ---- i18n ----
 
 let _strings = {};
@@ -262,7 +282,12 @@ async function api(path, opts = {}) {
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
   if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = CSRF;
   const res = await fetch(path, Object.assign({}, opts, { headers }));
-  const body = await res.json();
+  const body = await res.json().catch((e) => {
+    // Not JSON, such as the error page of a proxy in between: the parser's
+    // own words say nothing to whoever reads them in a list or a message.
+    if (e.name !== 'SyntaxError') throw e;
+    throw new Error(t('error.unreadable_answer').replace('{status}', res.status));
+  });
   // A cancelled live poll may have finished reading before fetch noticed the
   // abort. Do not let that obsolete response reach a renderer.
   if (opts.signal && opts.signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -1817,6 +1842,7 @@ async function loadProfiles(opts = {}) {
     const { profiles, distribute } = await api('/api/profiles', opts);
     _distributeOn = Boolean(distribute);
     _lastProfiles = profiles;
+    listLoaded(el);
     refreshCodexCreditsVisibility(opts);
     renderStatStrip(profiles);
     if (!profiles.length) {
@@ -1830,7 +1856,8 @@ async function loadProfiles(opts = {}) {
     setLiveHtml(el, ordered.map((p) => renderProfileCard(p)).join(''));
   } catch (e) {
     if (e.name === 'AbortError') return;
-    setLiveHtml(el, `<div class="empty">${esc(t('empty.profiles_load_error_prefix'))} ${esc(e.message)}</div>`);
+    const error = `${t('empty.profiles_load_error_prefix')} ${e.message}`;
+    if (!keepRows(el, error)) setLiveHtml(el, `<div class="empty">${esc(error)}</div>`);
   }
 }
 
@@ -1950,6 +1977,8 @@ function filteredSortedProfiles(profiles) {
   return list.slice().sort(sorters[_profileSort] || sorters.priority);
 }
 
+const profilesFilter = () => JSON.stringify([_profileSearch, _profileStatusFilter, _profileSort]);
+
 let _profileDragActive = false;
 
 async function loadProfilesTable(opts = {}) {
@@ -1960,6 +1989,7 @@ async function loadProfilesTable(opts = {}) {
     const { profiles, distribute } = await api('/api/profiles', opts);
     _distributeOn = Boolean(distribute);
     _lastProfiles = profiles;
+    listLoaded(el, profilesFilter());
     if (sub) {
       const enabledCount = profiles.filter((p) => p.enabled).length;
       const activeName = (_lastStatus && _lastStatus.current_profile_name) || null;
@@ -1977,7 +2007,8 @@ async function loadProfilesTable(opts = {}) {
     setLiveHtml(el, visible.map(renderProfileTableRow).join(''));
   } catch (e) {
     if (e.name === 'AbortError') return;
-    setLiveHtml(el, `<div class="empty" style="border:none;">${esc(t('empty.profiles_load_error_prefix'))} ${esc(e.message)}</div>`);
+    const error = `${t('empty.profiles_load_error_prefix')} ${e.message}`;
+    if (!keepRows(el, error, profilesFilter())) setLiveHtml(el, `<div class="empty" style="border:none;">${esc(error)}</div>`);
   }
 }
 
@@ -2855,18 +2886,16 @@ let _usageShown = null;   // the period whose figures are on screen
 
 async function loadUsageSummary(opts = {}) {
   const range = _usageRange;
-  const charts = document.getElementById('usageCharts'), costRow = document.getElementById('costRow');
-  const busy = _usageShown !== null && _usageShown !== range;
-  charts.setAttribute('aria-busy', busy);
-  costRow.setAttribute('aria-busy', busy);
+  const [charts, costRow, projectList] = ['usageCharts', 'costRow', 'projectUsageList'].map((id) => document.getElementById(id));
+  const setBusy = (busy, ...cards) => cards.forEach((el) => el.setAttribute('aria-busy', busy));
+  setBusy(_usageShown !== null && _usageShown !== range, charts, costRow, projectList);
   try {
     const summary = await api(`/api/usage/summary?range=${encodeURIComponent(range)}`, opts);
     const profiles = _lastProfiles.length ? _lastProfiles : (await api('/api/profiles', opts)).profiles;
     // The answer for a period chosen earlier can arrive last.
     if (range !== _usageRange) return;
     _usageShown = range;
-    charts.setAttribute('aria-busy', false);
-    costRow.setAttribute('aria-busy', false);
+    setBusy(false, charts, costRow, projectList);
     applyMiniChartStyle('tokens', currentMiniChartStyle('tokens'));
     applyMiniChartStyle('model', currentMiniChartStyle('model'));
     applyMiniChartStyle('account', currentMiniChartStyle('account'));
@@ -2875,6 +2904,7 @@ async function loadUsageSummary(opts = {}) {
     renderTokensChart(summary.daily_totals, summary.granularity, summary.bucket_hours);
     renderAccountUsageChart(summary.daily_totals_by_profile, summary.profile_colors, summary.profile_names);
     renderModelSplit(summary.model_split);
+    listLoaded(projectList, range);
     renderProjectUsageList(summary.project_split);
     renderHeatmap(summary.hourly_histogram);
     renderCostRow(profiles, summary.cost_by_profile);
@@ -2883,10 +2913,11 @@ async function loadUsageSummary(opts = {}) {
   } catch (e) {
     if (e.name === 'AbortError' || range !== _usageRange) return;
     // Overview stays usable even if usage data can't be loaded.
+    if (!keepRows(projectList, e.message, range)) setLiveHtml(projectList, `<div class="empty">${esc(e.message)}</div>`);
     const unreadable = e.code === 'store_unreadable';
     if (range === _usageShown && !unreadable) return;
     setLiveHtml(costRow, `<div class="empty">${esc(unreadable ? e.message : t('stats.load_failed'))}</div>`);
-    costRow.setAttribute('aria-busy', false);
+    setBusy(false, costRow, projectList);   // the charts are still those of the period before
   }
 }
 
@@ -2976,10 +3007,12 @@ async function loadActivityPreview(opts = {}) {
   const el = document.getElementById('activityPreview');
   try {
     const { events } = await api('/api/activity?limit=8', opts);
+    listLoaded(el);
     renderActivityFeed(el, events, false);
   } catch (e) {
     if (e.name === 'AbortError') return;
-    setLiveHtml(el, `<div class="empty">${esc(t('empty.activity_load_error_prefix'))} ${esc(e.message)}</div>`);
+    const error = `${t('empty.activity_load_error_prefix')} ${e.message}`;
+    if (!keepRows(el, error)) setLiveHtml(el, `<div class="empty">${esc(error)}</div>`);
   }
 }
 
@@ -3036,11 +3069,13 @@ async function loadActivity(opts = {}, older = false) {
   const load = ++_activityLoad;
   const el = document.getElementById('activityList');
   const params = activityQueryParams();
+  const filter = String(params);
   if (older) params.set('before', _activityEvents.at(-1).id);
   try {
     const { events } = await api(`/api/activity?${params}`, opts);
     if (load !== _activityLoad) return;
     _activityEvents = older ? _activityEvents.concat(events) : events;
+    listLoaded(el, filter);
     renderActivityFeed(el, _activityEvents, false);
     document.getElementById('activityOlderBtn').style.display = events.length < ACTIVITY_PAGE ? 'none' : 'block';
   } catch (e) {
@@ -3050,8 +3085,10 @@ async function loadActivity(opts = {}, older = false) {
       showToast('error', t('empty.activity_load_error_prefix'), e.message);
       return;
     }
+    const error = `${t('empty.activity_load_error_prefix')} ${e.message}`;
+    if (keepRows(el, error, filter)) return;
     document.getElementById('activityOlderBtn').style.display = 'none';
-    setLiveHtml(el, `<div class="empty">${esc(t('empty.activity_load_error_prefix'))} ${esc(e.message)}</div>`);
+    setLiveHtml(el, `<div class="empty">${esc(error)}</div>`);
   }
 }
 
