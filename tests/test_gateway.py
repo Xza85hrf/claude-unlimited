@@ -1,4 +1,9 @@
+import errno
+import http.client
 import json
+import os
+import socket
+import ssl
 import time
 import time as real_time
 from datetime import datetime, timedelta, timezone
@@ -455,6 +460,65 @@ def test_transport_network_error_on_every_profile_returns_503_not_unhandled_exce
     assert result.status == 503
     assert result.error == "upstream_unreachable"
     assert result.error_detail.startswith("[claude-unlimited]")
+
+
+@pytest.fixture
+def activity_lines(monkeypatch):
+    lines = []
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: lines.append((text, meta)))
+    return lines
+
+
+def _bad_certificate(verify_message):
+    error = ssl.SSLCertVerificationError("secret")
+    error.verify_message = verify_message   # as OpenSSL sets it
+    return error
+
+
+@pytest.mark.parametrize("error, cause", [
+    (TimeoutError("secret"), "timed out"),
+    (socket.gaierror(-2, "secret"), "host name not found"),
+    (ssl.SSLCertVerificationError("secret"), "certificate not trusted"),
+    (ssl.SSLError("secret"), "TLS error"),
+    (ConnectionRefusedError("secret"), "connection refused"),
+    (http.client.RemoteDisconnected("secret"), "connection dropped"),
+    (OSError("Tunnel connection failed: secret"), "network error"),
+    (_bad_certificate("certificate has expired"), "certificate not trusted: certificate has expired"),
+    (_bad_certificate("Hostname mismatch, certificate is not valid for 'secret'."), "certificate not trusted: Hostname mismatch"),
+    (OSError(errno.EHOSTUNREACH, "secret"), f"network error: {os.strerror(errno.EHOSTUNREACH)}"),
+    (OSError(errno.EMFILE, "secret"), f"network error: {os.strerror(errno.EMFILE)}"),
+    (http.client.BadStatusLine("secret"), "not an HTTP answer"),
+])
+def test_activity_names_why_a_connection_failed(pool_env, activity_lines, monkeypatch, error, cause):
+    monkeypatch.setattr(gateway_module, "NETWORK_RETRY_DELAY_SECONDS", 0)
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+
+    def transport(req):
+        raise error
+
+    gw = Gateway(transport=transport)
+    gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="a")
+    gw = Gateway(transport=transport)
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert [meta for text, meta in activity_lines if text == "A — could not reach upstream"] == [
+        f"{cause}; pinned profile, not rotating", f"{cause}, rotating to next eligible profile"]
+    assert "secret" not in str(activity_lines)   # an error's own text can hold a proxy password
+
+
+def test_an_error_body_cut_off_names_the_cause(pool_env, activity_lines):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True,
+                                     default_model="fallback")]))
+
+    def cut_off():
+        raise http.client.IncompleteRead(b"")
+        yield
+
+    gw = Gateway(transport=lambda req: UpstreamResponse(status=404, headers={}, body_chunks=cut_off(),
+                                                        connection=FakeConnection()))
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert ("A — could not reach upstream",
+            "connection dropped, rotating to next eligible profile") in activity_lines
 
 
 def test_oversized_body_fails_fast_instead_of_looping_every_profile(pool_env):
@@ -1548,6 +1612,24 @@ def test_a_keychain_failure_cools_the_profile_down_instead_of_exhausting_it(pool
     # The property that matters: a deadline exists, so it comes back by itself.
     assert runtime.cooldown_until is not None
     assert runtime.state != ProfileState.EXHAUSTED
+
+
+@pytest.mark.parametrize("pinned", [None, "a"])
+def test_a_credential_that_cannot_be_read_is_not_called_a_network_error(pool_env, activity_lines, monkeypatch, pinned):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+
+    class Locked:
+        def get_token(self, profile_id):
+            raise RuntimeError("secret path")
+
+    monkeypatch.setattr(gateway_module, "secret_store", Locked())
+    result = Gateway(transport=lambda req: pytest.fail("sent without a credential")).handle(
+        "POST", "/v1/messages", {}, b"{}", forced_profile_id=pinned)
+    assert (result.status, result.error) == (503, "credential_unreadable")
+    assert "stored credential" in result.error_detail
+    assert activity_lines[0] == ("A — could not read its stored credential",
+                                 "pinned profile, not rotating" if pinned else "rotating to next eligible profile")
+    assert "secret path" not in str(activity_lines) + result.error_detail
 
 
 # --- a codex account must be able to self-heal, exactly like an oauth one ---

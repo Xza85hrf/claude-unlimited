@@ -22,7 +22,10 @@ from __future__ import annotations
 import http.client
 import itertools
 import json
+import os
 import random
+import socket
+import ssl
 import threading
 import time
 from collections import deque
@@ -172,6 +175,29 @@ _CONTEXT_OVERFLOW_MARKERS = (b"too long", b"context window", b"context length",
 _MODEL_REFUSAL_MARKERS = (b"not found", b"unknown model", b"invalid model", b"does not exist",
                           b"not supported", b"no such model", b"unsupported model",
                           b"not available", b"model_not_found")
+
+
+# What Activity says of a failed connection. By the type of the error only: its
+# text can hold a path, or the address of a proxy with its password.
+_CONNECTION_FAILURES = (
+    (TimeoutError, "timed out"),
+    (socket.gaierror, "host name not found"),
+    (ssl.SSLCertVerificationError, "certificate not trusted"),
+    (ssl.SSLError, "TLS error"),
+    (ConnectionRefusedError, "connection refused"),
+    ((ConnectionError, http.client.IncompleteRead), "connection dropped"),
+    (http.client.BadStatusLine, "not an HTTP answer"),
+)
+
+
+def _connection_failure(exc: Exception) -> str:
+    text = next((text for kinds, text in _CONNECTION_FAILURES if isinstance(exc, kinds)), "network error")
+    # Two of them need the words OpenSSL and the system have for a code: an
+    # expired certificate and a wrong name, or no route and too many open files.
+    detail = getattr(exc, "verify_message", None)
+    if detail is None and text == "network error" and getattr(exc, "errno", None):
+        detail = os.strerror(exc.errno)
+    return f"{text}: {detail.partition(',')[0]}" if detail else text   # after the comma it names the host
 
 
 def _peek_error_body(resp: "UpstreamResponse") -> tuple[bytes, "UpstreamResponse"]:
@@ -723,6 +749,8 @@ def _may_spend_credits(p: Profile, settings) -> bool:
 
 
 MESSAGE_ALL_EXHAUSTED = "Claude Unlimited — all profiles are out of capacity."
+MESSAGE_CREDENTIAL_UNREADABLE = ("[claude-unlimited] Could not read the stored credential. Check that your "
+                                 "keychain or credential store is running and unlocked, then retry.")
 
 def _out_of_capacity(rt) -> bool:
     """Whether this Profile has no capacity left, as opposed to being
@@ -1615,7 +1643,14 @@ class Gateway:
                 # reason. ProviderUnavailable cools it down for a bounded
                 # time and lets it come back on its own.
                 with self._lock:
-                    self._observe_network_failure(profile.id, now)
+                    self._observe_network_failure(profile.id, now, cause="credential")
+                pinned = forced_profile_id is not None
+                activity.record("error", f"{profile.name} — could not read its stored credential",
+                                 meta="pinned profile, not rotating" if pinned
+                                 else "rotating to next eligible profile")
+                if pinned:
+                    return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
+                                          error="credential_unreadable", error_detail=MESSAGE_CREDENTIAL_UNREADABLE)
                 continue
 
             # Compact before the kind branch: oauth, api and codex all send the
@@ -1753,7 +1788,7 @@ class Gateway:
                     # keep-alive connection or a one-off DNS/TLS hiccup.
                     time.sleep(NETWORK_RETRY_DELAY_SECONDS)
                     resp = self._transport(upstream_req)
-            except (OSError, http.client.HTTPException):
+            except (OSError, http.client.HTTPException) as exc:
                 # http.client.HTTPException is NOT an OSError, so catching
                 # only OSError missed a whole real class of transport failure:
                 # BadStatusLine and IncompleteRead from a proxy or middlebox
@@ -1783,11 +1818,11 @@ class Gateway:
                     # the request clearly instead of a pointless immediate
                     # retry of the same unreachable upstream.
                     activity.record("error", f"{profile.name} — could not reach upstream",
-                                     meta="pinned profile, not rotating")
+                                     meta=f"{_connection_failure(exc)}; pinned profile, not rotating")
                     return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
                                           error="upstream_unreachable")
                 activity.record("error", f"{profile.name} — could not reach upstream",
-                                 meta="network error, rotating to next eligible profile")
+                                 meta=f"{_connection_failure(exc)}, rotating to next eligible profile")
                 continue
 
             attempt.connection = resp.connection
@@ -1854,7 +1889,7 @@ class Gateway:
                 # every later request off it for good after one large prompt.
                 try:
                     error_body, resp = _peek_error_body(resp)
-                except (OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException) as exc:
                     # The connection dropped while the error body was read —
                     # the same failure as one before the headers: release
                     # the slot, cool the Profile down, rotate (or fail, when
@@ -1865,11 +1900,11 @@ class Gateway:
                         self._observe_network_failure(profile.id, now)
                     if forced_profile_id is not None:
                         activity.record("error", f"{profile.name} — could not reach upstream",
-                                         meta="pinned profile, not rotating")
+                                         meta=f"{_connection_failure(exc)}; pinned profile, not rotating")
                         return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
                                               error="upstream_unreachable")
                     activity.record("error", f"{profile.name} — could not reach upstream",
-                                     meta="network error, rotating to next eligible profile")
+                                     meta=f"{_connection_failure(exc)}, rotating to next eligible profile")
                     continue
                 if _is_model_refusal(observation.status_code, error_body):
                     self._remember_rejected_model(profile, request_model(eco_body))
@@ -4427,7 +4462,7 @@ class Gateway:
     def _no_eligible_cause(self, snapshot) -> tuple:
         """(error code, message) when no Profile can serve and quota is not
         the reason: says whether the provider was overloaded (the only case
-        reported as overloaded_error) or unreachable."""
+        reported as overloaded_error) or unreachable, or no stored credential could be read."""
         causes = {self._unavailable_cause.get(rt.profile_id) for rt in snapshot.profiles
                   if rt.state == ProfileState.COOLDOWN and not rt.budget_unavailable}
         if "overloaded" in causes:
@@ -4437,6 +4472,8 @@ class Gateway:
             return "upstream_unreachable", ("[claude-unlimited] Could not reach the provider from any account "
                                             "(network error). Check your connection; the request can be "
                                             "retried in a few seconds.")
+        if "credential" in causes:
+            return "credential_unreadable", MESSAGE_CREDENTIAL_UNREADABLE
         return "no_eligible_profile", None
 
     def _credential_unusable(self, pool: Pool, profile: Profile, why: str, now: datetime) -> None:
@@ -4454,7 +4491,7 @@ class Gateway:
             notifications.notify_if_enabled("needs_attention", "Claude Unlimited",
                                               f"{profile.name} needs re-authentication.", pool.settings)
 
-    def _observe_network_failure(self, profile_id: str, now: datetime) -> None:
+    def _observe_network_failure(self, profile_id: str, now: datetime, cause: str = "network") -> None:
         """A transient failure reaching this Profile's upstream (network,
         a cut-off body, a locked keystore). Cooled down as ProviderUnavailable,
         except that the last Profile able to serve gets only a few seconds:
@@ -4465,7 +4502,7 @@ class Gateway:
                      for rt in self._runtime.values())
         retry_after = None if others else LAST_PROFILE_NETWORK_COOLDOWN_SECONDS
         self._observe(profile_id, ProviderUnavailable(retry_after_seconds=retry_after), now)
-        self._unavailable_cause[profile_id] = "network"
+        self._unavailable_cause[profile_id] = cause
 
     def _observe(self, profile_id: str, observation, now: datetime) -> None:
         snapshot = PoolSnapshot(profiles=list(self._runtime.values()), current_profile_id=self._current_profile_id)
