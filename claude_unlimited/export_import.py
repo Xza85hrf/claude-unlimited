@@ -246,7 +246,7 @@ def apply_import(
     result = {"profiles_added": 0, "profiles_updated": 0, "profiles_skipped": 0, "settings_applied": False}
 
     if import_settings and parsed.settings:
-        from .config import Settings, validated_settings_changes
+        from .config import Settings, update_settings, validated_settings_changes
 
         # Validated, not trusted. A bundle is a file from somewhere else, and
         # settings now carry decisions with real consequences — model_parity
@@ -364,18 +364,13 @@ def apply_import(
             save_pool(pool)
 
     if import_settings and parsed.settings:
-        with CONFIG_LOCK:
-            pool = load_pool()
-            # Merged onto the current settings, not built fresh from the
-            # bundle. Settings(**incoming) reverted every field the bundle did
-            # not mention back to its dataclass default — and a bundle exported
-            # by a version that predates a field simply has no key for it. So
-            # importing an older bundle silently reset the language and
-            # notification preferences of whoever imported it. This is also
-            # what update_settings() does, and the two should not disagree
-            # about what writing settings means.
-            pool.settings = replace(pool.settings, **incoming)
-            save_pool(pool)
+        # Merged onto the current settings, not built fresh from the
+        # bundle. Settings(**incoming) reverted every field the bundle did
+        # not mention back to its dataclass default — and a bundle exported
+        # by a version that predates a field simply has no key for it. So
+        # importing an older bundle silently reset the language and
+        # notification preferences of whoever imported it.
+        update_settings(**incoming)
         result["settings_applied"] = True
 
     activity_module.record("config", "Imported an export bundle", meta=str(result))

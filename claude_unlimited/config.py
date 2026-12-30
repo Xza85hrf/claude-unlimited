@@ -649,14 +649,38 @@ def save_pool(pool: Pool) -> None:
     _note_only_my_user(pool.settings.only_my_user)
 
 
+# Every setting that can be changed, with the en.json key of its name on the
+# Settings page: a change is logged under that name (_record_settings_changes).
 _SETTINGS_FIELDS = {
-    "update_mode", "language", "notifications_enabled", "notify_update_available",
-    "notify_approaching_threshold", "notify_rotated", "notify_quota_reset", "notify_needs_attention",
-    "distribute_sessions_default", "keep_usage_fresh", "model_parity", "grok_model_parity",
-    "gemini_model_parity",
-    "eco_tier", "speech_level", "codex_spend_credits", "return_to_preferred", "codex_cli_serving",
-    "grok_cli_serving",
-    "fable_limit_all_profiles", "context_1m", "only_my_user",
+    "update_mode": "settings.updates.mode_label",
+    "language": "settings.language.label",
+    "notifications_enabled": "settings.notifications.enable_label",
+    "notify_update_available": "settings.notifications.update_available",
+    "notify_approaching_threshold": "settings.notifications.approaching_threshold",
+    "notify_rotated": "settings.notifications.rotated",
+    "notify_quota_reset": "settings.notifications.quota_reset",
+    "notify_needs_attention": "settings.notifications.needs_attention",
+    "distribute_sessions_default": "settings.routing.distribute_label",
+    "keep_usage_fresh": "settings.daemon.usage_fresh_label",
+    "model_parity": "modal.add_profile.codex_mapping_col_openai",
+    "grok_model_parity": "settings.grok_parity.col_model",
+    "gemini_model_parity": "settings.gemini_parity.col_model",
+    "eco_tier": "settings.eco.mode",
+    "speech_level": "settings.speech.mode",
+    "codex_spend_credits": "settings.credits.spend_label",
+    "return_to_preferred": "settings.routing.return_label",
+    "codex_cli_serving": "settings.codex_cli.label",
+    "grok_cli_serving": "settings.grok_cli.label",
+    "fable_limit_all_profiles": "settings.routing.fable_all_label",
+    "context_1m": "settings.context1m.mode",
+    "only_my_user": "settings.only_my_user.label",
+}
+# Where a setting is one of several named choices: what the keys of those names begin with.
+_SETTING_CHOICES = {
+    "update_mode": "settings.updates.mode_",
+    "eco_tier": "settings.eco.",
+    "speech_level": "settings.speech.",
+    "context_1m": "settings.context1m.",
 }
 
 
@@ -805,7 +829,7 @@ def validated_settings_changes(changes: dict) -> dict:
     """Validates a settings payload. Shared by PATCH /api/settings and by
     bundle import, so an imported bundle cannot set something the API would
     have refused."""
-    unknown = set(changes) - _SETTINGS_FIELDS
+    unknown = set(changes) - set(_SETTINGS_FIELDS)
     if unknown:
         raise ValueError(f"Cannot change settings fields: {sorted(unknown)}")
     changes = dict(changes)
@@ -849,6 +873,51 @@ def update_settings(**changes) -> Settings:
     changes = validated_settings_changes(changes)
     with CONFIG_LOCK:
         pool = load_pool()
-        pool.settings = replace(pool.settings, **changes)
+        before = pool.settings
+        pool.settings = replace(before, **changes)
         save_pool(pool)
-        return pool.settings
+    try:
+        _record_settings_changes(before, pool.settings)
+    except Exception:
+        pass   # already saved, e.g. in place of a model table damaged by hand: a missing line must not fail that
+    return pool.settings
+
+
+def _record_settings_changes(before: Settings, after: Settings) -> None:
+    """One Activity line per setting whose value is another one now. In
+    English like the rest of Activity, whatever the Dashboard's language."""
+    from . import activity, gemini_models, grok_models, i18n, openai_models
+
+    tables = {"model_parity": openai_models, "grok_model_parity": grok_models, "gemini_model_parity": gemini_models}
+    names = i18n.load_locale(i18n.DEFAULT_LOCALE)
+    for field_name, label in _SETTINGS_FIELDS.items():
+        old, new = getattr(before, field_name), getattr(after, field_name)
+        if old == new:
+            continue
+        name = names[label]
+        if field_name in tables:
+            # Saving the page writes the default rows out: the same table as an unset one.
+            old, new = (tables[field_name].normalize_parity(rows) for rows in (old, new))
+            if old == new:
+                continue
+            name, value = f"{names['settings.parity.title']} → {name}", _changed_rows(old, new)
+        elif isinstance(old, bool):
+            value = "on" if new else "off"
+        elif field_name in _SETTING_CHOICES:
+            value = names[_SETTING_CHOICES[field_name] + new]
+        else:
+            value = i18n.locale_display_names()[new]
+        if field_name.startswith("notify_"):
+            name = f"{names['settings.notifications.title']} → {name}"
+        activity.record("config", f"Setting changed: {name}", meta=value)
+
+
+def _changed_rows(old: list, new: list) -> str:
+    said = []
+    for row in new:
+        if row not in old:
+            claude_effort = f", Claude effort {row['claude_effort']}" if row.get("claude_effort") else ""
+            said.append(f"{row['claude_model']} → {row['model']} (effort {row['effort']}{claude_effort})")
+    kept = {row["claude_model"] for row in new}
+    said += [f"{row['claude_model']} removed" for row in old if row["claude_model"] not in kept]
+    return ", ".join(said) or "order of the models"
