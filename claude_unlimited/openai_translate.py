@@ -120,6 +120,7 @@ def _message_to_input_items(message: dict) -> list[dict]:
 
     items: list[dict] = []
     text_parts: list[dict] = []
+    attached: list[dict] = []   # images and documents this message's tool results returned
 
     def _flush_text():
         if text_parts:
@@ -134,6 +135,8 @@ def _message_to_input_items(message: dict) -> list[dict]:
             text_parts.append(_text_part(role, block.get("text", "")))
         elif block_type == "image":
             text_parts.append(_image_part(block))
+        elif block_type == "document":
+            text_parts.extend(_document_parts(block))
         elif block_type == "tool_use":
             # A prior assistant turn's tool call must be its own input item
             # (OpenAI's function_call shape), not folded into a message's
@@ -149,13 +152,20 @@ def _message_to_input_items(message: dict) -> list[dict]:
             # Anthropic's tool_result maps to OpenAI's function_call_output,
             # keyed by the same call id (Anthropic names it tool_use_id).
             _flush_text()
+            output = _tool_result_text(block.get("content"), attached)
+            if block.get("is_error"):
+                # OpenAI has no field for a failed call.
+                output = f"The tool call failed:\n{output}" if output else "The tool call failed."
             items.append({
                 "type": "function_call_output",
                 "call_id": block.get("tool_use_id", ""),
-                "output": _tool_result_text(block.get("content")),
+                "output": output,
             })
         # Any other block type is skipped rather than raised on: losing one
         # unrecognized content block beats failing the whole request.
+    for number, block in enumerate(attached, 1):
+        text_parts.append({"type": "input_text", "text": f"Attachment {number}:"})
+        text_parts.extend([_image_part(block)] if block["type"] == "image" else _document_parts(block))
     _flush_text()
     return items
 
@@ -177,8 +187,15 @@ def _text_part(role: str, text: str) -> dict:
     return {"type": kind, "text": text}
 
 
+def media_source(block: dict) -> dict:
+    """The source of an image or a document; one that is no object is an
+    unrecognized shape like any other, not a reason to fail the request."""
+    source = block.get("source")
+    return source if isinstance(source, dict) else {}
+
+
 def _image_part(block: dict) -> dict:
-    source = block.get("source") or {}
+    source = media_source(block)
     if source.get("type") == "base64":
         media_type = source.get("media_type", "image/png")
         data = source.get("data", "")
@@ -188,15 +205,80 @@ def _image_part(block: dict) -> dict:
     return {"type": "input_text", "text": "[image omitted — unrecognized source shape]"}
 
 
-def _tool_result_text(content) -> str:
+def document_text(block: dict) -> Optional[str]:
+    """The text of a document block that is plain text already, else None."""
+    source = media_source(block)
+    text = source.get({"text": "data", "content": "content"}.get(source.get("type"), ""))
+    if not isinstance(text, str):
+        return None
+    title = block.get("title")
+    return f"[Document: {title}]\n{text}" if title else text
+
+
+def _document_parts(block: dict) -> list[dict]:
+    source = media_source(block)
+    text = document_text(block)
+    if text is not None:
+        return [{"type": "input_text", "text": text}]
+    if source.get("type") == "base64":
+        name = str(block.get("title") or "document")
+        media_type = source.get("media_type", "application/pdf")
+        return [{"type": "input_file",
+                 "filename": name if name.lower().endswith(".pdf") else f"{name}.pdf",
+                 "file_data": f"data:{media_type};base64,{source.get('data', '')}"}]
+    if source.get("type") == "url":
+        return [{"type": "input_file", "file_url": source.get("url", "")}]
+    if source.get("type") == "content" and isinstance(source.get("content"), list):
+        return [_image_part(b) if b.get("type") == "image" else {"type": "input_text", "text": b.get("text") or ""}
+                for b in source["content"] if isinstance(b, dict) and b.get("type") in ("text", "image")]
+    return [{"type": "input_text", "text": "[document omitted — unrecognized source shape]"}]
+
+
+def attach_media(block: dict, attached: list[dict]) -> str:
+    """The line that stands in a tool result for an image or a document.
+
+    A function call's output is only sure to take text, so the block itself
+    goes into `attached`, and the caller sends it as user input after the
+    message's tool results. A document that is plain text needs no detour."""
+    text = document_text(block) if block["type"] == "document" else None
+    if text is not None:
+        return text
+    attached.append(block)
+    return f"[Attachment {len(attached)} ({block['type']}): it follows the tool results.]"
+
+
+def _tool_result_text(content, attached: list[dict]) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        # The rest goes as JSON: a tool search answers with tool_reference
+        # blocks, and only they say which tools it loaded.
+        parts = [b if isinstance(b, str) else b.get("text", "") if b.get("type") == "text"
+                 else attach_media(b, attached) if b.get("type") in ("image", "document")
+                 else json.dumps(b) for b in content if isinstance(b, (str, dict))]
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def leave_media_out(provider_body: dict) -> bool:
+    """Puts a note in place of every image and file of a translated request,
+    OpenAI's shape or Gemini's. False when it holds none."""
+    note = "[An image or document was here. This model did not accept it.]"
+    found = False
+    for item in provider_body.get("input") or []:
+        for part in item.get("content") or []:
+            if part.get("type") in ("input_image", "input_file"):
+                part.clear()
+                part.update({"type": "input_text", "text": note})
+                found = True
+    for content in provider_body.get("contents") or []:
+        for part in content.get("parts") or []:
+            if part.pop("inlineData", None) is not None:
+                part["text"] = note
+                found = True
+    return found
 
 
 # Tools Anthropic runs on its own servers rather than handing back to the

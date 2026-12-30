@@ -82,7 +82,9 @@ kind is not verified on the others — this is the project's most repeated defec
   takes it, since the one it replaces is spent. A daemon that stops waits (10 s at most, after its
   open answers) for a refresh under way and retries failed saves; updates and dashboard restarts
   hold off while a login is unsaved.
-- `openai_translate.py` — pure Anthropic ⇄ OpenAI shape mapping, both directions.
+- `openai_translate.py` — pure Anthropic ⇄ OpenAI shape mapping, both directions. An image or
+  document inside a tool result goes out as user input after the results, since a function
+  call's output is only sure to take text; `gemini_translate.py` does the same.
 - `wire_formats.py` — which endpoint shape a Profile speaks, and how to translate to it.
 - `usage_tracking.py` — tees the response to count tokens without altering a byte of it.
 - `session_tokens.py` — the per-session credential behind `code --profile` and

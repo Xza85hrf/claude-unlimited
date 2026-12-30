@@ -84,6 +84,91 @@ def test_tool_result_with_structured_content_blocks_joins_text_parts():
     assert out["input"][0]["output"] == "line one\nline two"
 
 
+def _tool_results(*results) -> dict:
+    return {"messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": f"call_{n}", **result} for n, result in enumerate(results, 1)]}]}
+
+
+def test_plain_strings_in_a_tool_results_list_are_text_too():
+    body = _tool_results({"content": ["one", {"type": "text", "text": "two"}]})
+    assert anthropic_request_to_openai(body, TARGET)["input"][0]["output"] == "one\ntwo"
+
+
+def test_a_tool_search_says_which_tools_it_loaded():
+    found = [{"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "tool_reference", "tool_name": "Lookup"}]
+    item, = anthropic_request_to_openai(_tool_results({"content": found}), TARGET)["input"]
+    assert [json.loads(line) for line in item["output"].splitlines()] == found
+
+
+PNG = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+PDF = {"type": "document", "title": "Report", "source": {
+    "type": "base64", "media_type": "application/pdf", "data": "JVBE"}}
+
+
+def test_an_image_in_a_tool_result_follows_the_results_as_user_input():
+    # Claude Code reads an image file, and every browser tool returns a
+    # screenshot, as a tool result. It used to become an empty string.
+    body = _tool_results({"content": [{"type": "text", "text": "Saved."}, PNG]}, {"content": "total 0"})
+    out = anthropic_request_to_openai(body, TARGET)
+    assert out["input"] == [
+        {"type": "function_call_output", "call_id": "call_1",
+         "output": "Saved.\n[Attachment 1 (image): it follows the tool results.]"},
+        {"type": "function_call_output", "call_id": "call_2", "output": "total 0"},
+        {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Attachment 1:"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+        ]},
+    ]
+
+
+def test_a_pdf_in_a_tool_result_becomes_an_input_file():
+    out = anthropic_request_to_openai(_tool_results({"content": [PNG]}, {"content": [PDF]}), TARGET)
+    assert out["input"][1]["output"] == "[Attachment 2 (document): it follows the tool results.]"
+    assert out["input"][2]["content"][2:] == [
+        {"type": "input_text", "text": "Attachment 2:"},
+        {"type": "input_file", "filename": "Report.pdf", "file_data": "data:application/pdf;base64,JVBE"},
+    ]
+
+
+@pytest.mark.parametrize("source,expected", [
+    ({"type": "base64", "media_type": "application/pdf", "data": "JVBE"},
+     [{"type": "input_file", "filename": "notes.pdf", "file_data": "data:application/pdf;base64,JVBE"}]),
+    ({"type": "url", "url": "https://example.com/a.pdf"},
+     [{"type": "input_file", "file_url": "https://example.com/a.pdf"}]),
+    ({"type": "text", "media_type": "text/plain", "data": "plain"},
+     [{"type": "input_text", "text": "[Document: notes.pdf]\nplain"}]),
+    ({"type": "content", "content": "plain"},
+     [{"type": "input_text", "text": "[Document: notes.pdf]\nplain"}]),
+    ({"type": "content", "content": [{"type": "text", "text": "page 1"}, PNG]},
+     [{"type": "input_text", "text": "page 1"},
+      {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]),
+    ({"type": "content", "content": [{"type": "text", "text": None}]},
+     [{"type": "input_text", "text": ""}]),
+    ({"type": "file", "file_id": "file_1"},
+     [{"type": "input_text", "text": "[document omitted — unrecognized source shape]"}]),
+    ("notes.pdf",
+     [{"type": "input_text", "text": "[document omitted — unrecognized source shape]"}]),
+])
+def test_an_attached_document_is_passed_on(source, expected):
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "document", "title": "notes.pdf", "source": source}]}]}
+    assert anthropic_request_to_openai(body, TARGET)["input"] == [
+        {"type": "message", "role": "user", "content": expected}]
+
+
+def test_an_image_whose_source_is_no_object_does_not_cost_the_request():
+    out = anthropic_request_to_openai(_tool_results({"content": [{"type": "image", "source": "a.png"}]}), TARGET)
+    assert out["input"][1]["content"][1] == {
+        "type": "input_text", "text": "[image omitted — unrecognized source shape]"}
+
+
+@pytest.mark.parametrize("content,expected", [
+    ("exit code 1", "The tool call failed:\nexit code 1"), (None, "The tool call failed.")])
+def test_a_failed_tool_call_says_so(content, expected):
+    out = anthropic_request_to_openai(_tool_results({"content": content, "is_error": True}), TARGET)
+    assert out["input"][0]["output"] == expected
+
+
 def test_base64_image_block_becomes_a_data_uri_input_image():
     body = {"messages": [{
         "role": "user",

@@ -218,15 +218,30 @@ def _looks_like_model_rejection(status: int, body_text: str) -> bool:
 
 
 # "the input is bigger than this model will take", in the several wordings the
-# providers use for it.
-_CONTEXT_OVERFLOW_PATTERN = re.compile(
+# providers use for it. The last one can also be about the size of one file.
+_PROMPT_TOO_LONG_PATTERN = re.compile(
     r"context[_ ]length|context window|maximum context|too many tokens|"
-    r"prompt is too long|input is too long|reduce the length|exceeds? the (?:model|maximum)",
-    re.IGNORECASE)
+    r"prompt is too long|input is too long|reduce the length", re.IGNORECASE)
+_CONTEXT_OVERFLOW_PATTERN = re.compile(
+    _PROMPT_TOO_LONG_PATTERN.pattern + r"|exceeds? the (?:model|maximum)", re.IGNORECASE)
 
 
 def _looks_like_context_overflow(body_text: str) -> bool:
     return bool(_CONTEXT_OVERFLOW_PATTERN.search(body_text))
+
+
+# Not "revision" or "documentation", which an error of any kind can mention.
+_MEDIA_PATTERN = re.compile(r"image|\bvision|input_file|file_data|pdf|document(?!ation)", re.IGNORECASE)
+
+
+def _may_be_about_media(status: int, body_text: str) -> bool:
+    """Whether a refusal can be about an image or a file in the request: it
+    names one, or it gives no other reason this module knows. A prompt that is
+    too long is the client's to shorten, whatever the refusal names."""
+    if status not in (400, 413, 415, 422) or _PROMPT_TOO_LONG_PATTERN.search(body_text):
+        return False
+    return bool(_MEDIA_PATTERN.search(body_text)) or not (
+        _looks_like_model_rejection(status, body_text) or _looks_like_context_overflow(body_text))
 
 
 def forget_model_substitutions() -> None:
@@ -591,6 +606,7 @@ def run(profile: Profile, stored_credential: str, body: bytes,
     attempts = [(m, replay_reasoning) for m in candidates]
     effort_fixed: set = set()
     no_access: set = set()   # models this Gemini key was refused
+    without_media = False
     index = 0
     while index < len(attempts):
         model, replay_reasoning = attempts[index]
@@ -609,6 +625,8 @@ def run(profile: Profile, stored_credential: str, body: bytes,
             # (400 invalid-argument), which hits tool-less side calls and Test
             # connection probes. Leave Codex's payload untouched.
             provider_body.pop("tool_choice", None)
+        if without_media:
+            openai_translate.leave_media_out(provider_body)
         payload = json.dumps(provider_body).encode("utf-8")
         headers = backend.build_headers(cred, is_subscription=is_subscription, ids=ids,
                                         turn_state=turn_token, turn_index=turn)
@@ -675,6 +693,17 @@ def run(profile: Profile, stored_credential: str, body: bytes,
                      or "signature" in text.lower()   # Gemini's word for it
                      or _looks_like_context_overflow(text))):
             attempts.insert(index, (model, False))
+            continue
+
+        # An image or a file this model cannot read. Claude Code sends the
+        # whole history again on every turn, so one refused screenshot would
+        # refuse the rest of the session: retry once with a note in its place.
+        # Checked before the model rejection below, whose wording can match a
+        # refused image too and would move the conversation to another model.
+        if (not without_media and _may_be_about_media(status, text)
+                and openai_translate.leave_media_out(provider_body)):
+            without_media = True
+            attempts.insert(index, (model, replay_reasoning))
             continue
 
         if backend.kind == "gemini" and gemini_backend.refuses_only_the_model(status, text):

@@ -1012,6 +1012,61 @@ def test_other_errors_are_not_effort_refusals():
     assert bridge_module._effort_replacement(429, _ASTRA_MINIMAL + " reasoning.effort", "minimal") is None
 
 
+def _screenshot_body() -> bytes:
+    return json.dumps({"model": "claude-fable-5", "messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]}]}]}).encode()
+
+
+@pytest.mark.parametrize("refusal", [
+    _model_error("Image input is not supported."),
+    # Also reads as "not this model", which would move on to another one.
+    _model_error("Invalid model input: image."),
+    _model_error("Unsupported Media Type", status=415),
+])
+def test_a_refused_image_is_left_out_on_the_same_model(monkeypatch, refusal):
+    """Claude Code sends the whole history again on every turn, so a model that
+    takes no images would refuse the rest of the session."""
+    conns = _install_fake_connections(monkeypatch, [refusal, _ok()])
+
+    result = run(_subscription_profile(), _cred(), _screenshot_body())
+    list(result.body_chunks)
+
+    assert result.status == 200
+    assert _sent_model(conns[0]) == _sent_model(conns[1])
+    assert b"input_image" in conns[0].requests[0]["body"]
+    assert b"input_image" not in conns[1].requests[0]["body"]
+    assert b"did not accept it" in conns[1].requests[0]["body"]
+
+
+@pytest.mark.parametrize("refusal,requests", [
+    # Each names its own reason, so the image is kept.
+    ("The model `gpt-6.1-sol` does not exist.", 2),
+    ("The model `gpt-6.1-sol` does not exist. See the documentation.", 2),
+    ("The model `gpt-6.1-sol` does not exist in this revision.", 2),
+    ("Your input exceeds the maximum context length", 1),
+    ("The document and the images exceed this model's context window.", 1),
+])
+def test_an_image_is_kept_when_the_refusal_is_about_something_else(monkeypatch, refusal, requests):
+    conns = _install_fake_connections(monkeypatch, [_model_error(refusal), _ok()])
+    list(run(_subscription_profile(), _cred(), _screenshot_body(), replay_reasoning=False).body_chunks)
+    assert len(conns) == requests
+    assert b"input_image" in conns[-1].requests[0]["body"]
+
+
+def test_an_image_over_a_size_limit_is_left_out(monkeypatch):
+    conns = _install_fake_connections(monkeypatch, [
+        _model_error("The image exceeds the maximum size of 20 MB."), _ok()])
+    assert run(_subscription_profile(), _cred(), _screenshot_body(), replay_reasoning=False).status == 200
+    assert b"input_image" not in conns[1].requests[0]["body"]
+
+
+def test_an_image_is_left_out_only_once(monkeypatch):
+    conns = _install_fake_connections(monkeypatch, [_model_error("Bad request"), _model_error("Bad request")])
+    assert run(_subscription_profile(), _cred(), _screenshot_body()).status == 400
+    assert len(conns) == 2
+
+
 def test_every_failed_codex_refresh_escalates_and_is_logged(monkeypatch, tmp_path):
     """Issue #10, codex side: a non-429 failure used to re-arm only the 60s
     cooldown, silently, and a 429 never escalated past 15 minutes."""

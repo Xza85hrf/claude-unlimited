@@ -133,6 +133,38 @@ def test_request_leaves_server_tools_out_and_does_not_force_them():
     assert "tools" not in out and "toolConfig" not in out
 
 
+def test_images_and_documents_reach_gemini_from_a_tool_result_and_from_the_user():
+    def media(kind, media_type, data):
+        return {"type": kind, "source": {"type": "base64", "media_type": media_type, "data": data}}
+
+    out = gemini_translate.anthropic_request_to_gemini({"messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "text", "text": "Saved."}, media("image", "image/png", "iVBORw==")]},
+            media("document", "application/pdf", "JVBE"),
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "plain"}},
+        ]},
+    ]}, OpenAIModelTarget("gemini-3.5-flash", "medium"))
+    assert out["contents"][1]["parts"] == [
+        # As text, a 1 MB screenshot was 1.4 million characters of base64.
+        {"functionResponse": {"name": "Read", "response": {
+            "result": "Saved.\n[Attachment 1 (image): it follows the tool results.]"}}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "JVBE"}},
+        {"text": "plain"},
+        {"text": "Attachment 1:"},
+        {"inlineData": {"mimeType": "image/png", "data": "iVBORw=="}},
+    ]
+
+
+def test_a_source_that_is_no_object_does_not_cost_the_request():
+    out = gemini_translate.anthropic_request_to_gemini({"messages": [{"role": "user", "content": [
+        {"type": "image", "source": "a.png"}, {"type": "document", "source": "a.pdf"}]}]},
+        OpenAIModelTarget("gemini-3.5-flash", "medium"))
+    assert out["contents"][0]["parts"] == [{"text": "[image omitted — unrecognized source shape]"},
+                                           {"text": "[document omitted — unrecognized source shape]"}]
+
+
 def test_request_replays_thought_signature_and_maps_tool_result():
     body = {
         "messages": [
