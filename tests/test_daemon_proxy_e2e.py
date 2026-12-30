@@ -12,6 +12,7 @@ import claude_unlimited.daemon as daemon
 from claude_unlimited import placeholder_token, session_tokens
 from claude_unlimited.config import Pool, Profile, save_pool
 from claude_unlimited.upstream import UpstreamResponse
+from test_openai_bridge import FakeHTTPResponse, FakeHTTPSConnection
 
 
 class FakeConnection:
@@ -270,6 +271,30 @@ def test_a_slow_upstream_error_arrives_as_the_providers_own_sse_error(running_pr
     last = data.rstrip(b"\n").split(b"\n\n")[-1]
     assert last.startswith(b"event: error\ndata: ")
     assert json.loads(last.split(b"data: ", 1)[1]) == envelope
+
+
+def test_a_slow_codex_error_arrives_with_anthropics_type(running_proxy_server, fast_keepalive, monkeypatch):
+    # The 200 is already out here, so the type is all that says what happened.
+    released = threading.Event()
+
+    class SlowConnection(FakeHTTPSConnection):
+        def getresponse(self):
+            released.wait(5)
+            return FakeHTTPResponse(
+                503, {}, b'{"error": {"code": "server_is_overloaded", "message": "Try again later."}}')
+
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="codex", auth_mode="chatgpt_subscription",
+                                     automatic=True, enabled=True)]))
+    monkeypatch.setattr("claude_unlimited.openai_bridge.http.client.HTTPSConnection", SlowConnection)
+    threading.Timer(0.2, released.set).start()
+    body = b'{"model": "claude-opus-5", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+
+    with urllib.request.urlopen(_stream_request(running_proxy_server, body), timeout=5) as resp:
+        assert resp.status == 200
+        data = resp.read()
+    last = data.rstrip(b"\n").split(b"\n\n")[-1]
+    assert json.loads(last.split(b"data: ", 1)[1]) == {
+        "type": "error", "error": {"type": "overloaded_error", "message": "Try again later."}}
 
 
 def test_a_fast_stream_is_untouched(running_proxy_server):

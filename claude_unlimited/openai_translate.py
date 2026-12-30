@@ -390,6 +390,37 @@ def _provider_error(error) -> dict:
             "message": str(error.get("message") or f"The provider reported an error ({code.strip() or 'no reason'}).")}
 
 
+# Anthropic's error type for each HTTP status (platform.claude.com/docs/en/api/errors).
+# 503 is not in that list; daemon.py calls it an overload too.
+_ERROR_TYPES = {
+    401: "authentication_error", 402: "billing_error", 403: "permission_error",
+    404: "not_found_error", 409: "conflict_error", 413: "request_too_large",
+    429: "rate_limit_error", 503: "overloaded_error", 504: "timeout_error",
+    529: "overloaded_error",
+}
+
+
+def error_from_answer(status: int, text: str) -> dict:
+    """A provider's non-2xx answer as Anthropic's error body: the type follows
+    the status, the message is the provider's sentence without the JSON around
+    it. A body in no known shape (an HTML page) is passed on as it is."""
+    message = text
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):   # the second one for a body nested too deeply
+        parsed = None
+    if isinstance(parsed, dict):
+        # {"error": {"message": ...}} (OpenAI, Google), {"message": ...} (a
+        # gateway), {"detail": ...} (the ChatGPT backend), {"error": ...} (xAI).
+        # That one last: beside a message it is only "Bad Request".
+        error = parsed.get("error")
+        said = (error.get("message") if isinstance(error, dict) else None,
+                parsed.get("message"), parsed.get("detail"), error)
+        message = next((s for s in said if isinstance(s, str) and s.strip()), text)
+    kind = _ERROR_TYPES.get(status) or ("invalid_request_error" if status < 500 else "api_error")
+    return {"type": "error", "error": {"type": kind, "message": message.strip()[:2000] or f"HTTP {status}"}}
+
+
 @dataclass
 class _Block:
     """One output item of the provider's that becomes a content block."""
