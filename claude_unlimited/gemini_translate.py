@@ -498,12 +498,15 @@ class GeminiResponseTranslator:
             reasoning_tokens=thoughts_raw,
         )
 
-    def _map_finish_reason(self, reason: Optional[str]) -> str:
-        if reason == "MAX_TOKENS":
+    def _map_finish_reason(self, reason: Optional[str]) -> Optional[str]:
+        """Anthropic's stop reason, or None for an answer that broke off."""
+        if reason in ("MAX_TOKENS", "CONTINUATION"):   # both are a token limit
             return "max_tokens"
         if reason in _REFUSAL_FINISH_REASONS:
             return "refusal"
-        return "tool_use" if self._saw_tool_use else "end_turn"
+        if self._saw_tool_use:
+            return "tool_use"
+        return "end_turn" if reason == "STOP" else None
 
     def _emit_terminal(self, finish_reason: Optional[str]) -> Iterator[bytes]:
         if self.finished:
@@ -523,6 +526,12 @@ class GeminiResponseTranslator:
                 "reasoning_tokens": self.usage.reasoning_tokens,
             },
         })
+        if stop_reason is None:
+            # MALFORMED_FUNCTION_CALL, OTHER and the like: as a clean end_turn
+            # the client would take the task for done. Its tokens are spent all
+            # the same, so the error comes after the message_delta with them.
+            yield from self.abort(f"Gemini broke off the answer ({finish_reason}).")
+            return
         yield self._sse("message_stop", {"type": "message_stop"})
 
     def feed(self, event: dict) -> Iterator[bytes]:
