@@ -1197,7 +1197,9 @@ async function loadStats(opts = {}) {
   const tt = data.totals || {};
   const cacheHit = tt.cache_hit_percent === null || tt.cache_hit_percent === undefined
     ? '—' : `${tt.cache_hit_percent}%`;
-  const peak = Math.max(...(data.buckets || []).map((b) => b.cost_usd || 0), 0);
+  // The buckets count tokens; what each one cost is in the lines of the chart.
+  const peak = Math.max(...(data.buckets || []).map((_, i) =>
+    (data.series || []).reduce((sum, s) => sum + s.points[i], 0)), 0);
   const began = data.history_begins ? new Date(data.history_begins).toLocaleDateString() : null;
 
   const unsaved = data.unsaved || {};

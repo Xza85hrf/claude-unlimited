@@ -355,6 +355,12 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   };
   await run('loadStats()');
   out.stats_mixed = text(run('_lastLiveHtml.statsBody'));
+  responses[statsUrl] = {
+    totals: mixed, buckets: ['26', '27', '28'].map((day) => ({ date: `2026-12-${day}`, tokens: 100, requests: 1 })),
+    series: [{ kind: 'codex', points: [1, 4, 4.5] }, { kind: 'oauth', points: [2, 1.25, 0] }],
+  };
+  await run('delete _lastLiveHtml.statsBody; loadStats()');
+  out.stats_two_lines = text(run('_lastLiveHtml.statsBody'));
   responses[statsUrl] = { totals: unknown, by_model: [unknown] };
   await run('delete _lastLiveHtml.statsBody; loadStats()');
   out.stats_unpriced = text(run('_lastLiveHtml.statsBody'));
