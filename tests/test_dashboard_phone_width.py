@@ -31,9 +31,14 @@ def test_the_profile_table_scrolls_inside_its_card():
 @pytest.mark.parametrize("selector", [".table-head", ".table .row"])
 def test_the_profile_table_scrolls_on_a_phone_only(selector):
     # A window of 641 px leaves the card 499; one of 762 has room for the usual columns.
-    wide, narrow = BEFORE.split("@media (max-width: 761px) {")
+    wide, narrow = BEFORE.split("@media (max-width: 761px) {", 1)
     assert _has(narrow, selector, "min-width: 499px")
     assert not _has(wide, selector, "min-width")
+
+
+def test_two_choices_side_by_side_in_a_dialog_wrap():
+    # The Spanish ones need a window of 680 px, more than a phone has.
+    assert "@media (max-width: 761px) { .modal .seg-row { flex-wrap: wrap; } }" in BEFORE
 
 
 @pytest.mark.parametrize("selector, declaration", [
@@ -44,7 +49,6 @@ def test_the_profile_table_scrolls_on_a_phone_only(selector):
     (".topbar .seg-row", "flex-wrap: wrap"),
     (".cmd-row .code-row", "flex-wrap: wrap"),
     (".chart-head", "flex-wrap: wrap"),
-    (".modal .seg-row", "flex-wrap: wrap"),   # two choices side by side in a dialog
     (".modal .seg-row .seg-btn", "flex-basis: auto; white-space: normal"),
     (".modal .field-label", "overflow-wrap: anywhere"),   # a long word of a translation
     ("#importPane .check-row", "flex-wrap: wrap"),   # its button lay over the text

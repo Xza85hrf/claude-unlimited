@@ -1110,6 +1110,7 @@
                     font-family: ui-monospace, "SF Mono", Menlo, monospace; }
   .confirm-hint { font-size: var(--fs-micro); color: var(--text-faint); margin-top: 6px; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+  @media (max-width: 761px) { .modal .seg-row { flex-wrap: wrap; } }
 
   /* ---- phone width ---- */
   /* Nothing may be wider than the page: a panel clips what sticks out of it,
@@ -1117,7 +1118,7 @@
   @media (max-width: 640px) {
     .main { padding-left: 16px; padding-right: 16px; }
     .stat-strip { grid-template-columns: 1fr; }
-    .topbar, .filter-chips, .topbar .seg-row, .cmd-row .code-row, .chart-head, .modal .seg-row, #importPane .check-row { flex-wrap: wrap; }
+    .topbar, .filter-chips, .topbar .seg-row, .cmd-row .code-row, .chart-head, #importPane .check-row { flex-wrap: wrap; }
     .modal .seg-row .seg-btn { flex-basis: auto; white-space: normal; }
     .modal .field-label { overflow-wrap: anywhere; }
     #importPane .btn { flex-basis: 100%; justify-content: center; }
