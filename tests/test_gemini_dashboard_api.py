@@ -159,7 +159,8 @@ def test_connection_test_supports_gemini_profile(isolated_env, monkeypatch):
     fake_result = openai_bridge.OpenAIBridgeResult(
         status=200,
         headers={"content-type": "text/event-stream"},
-        body_chunks=iter([b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"]),
+        body_chunks=iter([b'event: message_start\ndata: {"type":"message_start","message":{}}\n\n',
+                          b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"]),
     )
     mock_run = MagicMock(return_value=fake_result)
     monkeypatch.setattr(openai_bridge, "run", mock_run)
