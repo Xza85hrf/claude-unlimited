@@ -125,12 +125,14 @@ def test_gateway_retries_once_without_historical_thinking_and_relays_the_success
     sent = []
 
     def transport(req):
+        assert req.url == URL + "?beta=true"
         sent.append(json.loads(req.body))
         if len(sent) == 1:
             return _resp(400, json.dumps(REJECTION).encode())
         return _resp(200)
 
-    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, json.dumps(_history()).encode())
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, json.dumps(_history()).encode(),
+                                                 query="beta=true")
     assert result.status == 200
     assert len(sent) == 2
     assert any(b.get("type") == "thinking" for b in sent[0]["messages"][1]["content"])

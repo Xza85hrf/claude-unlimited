@@ -169,13 +169,17 @@ def build_upstream_request(
     inbound_body: bytes,
     *,
     claude_effort: Optional[str] = None,
+    query: str = "",
 ) -> UpstreamRequest:
     """`claude_effort`, when given, is written to `output_config.effort` on a
     /v1/messages body for oauth- and api-kind Profiles — the Claude side of a
     parity row's reasoning effort. It is the caller's job (gateway) to resolve
     it against the request's model and the per-model support gate
     (openai_models.claude_effort_for), so this module never guesses and stays
-    free of a model-catalogue dependency. None = leave the body untouched."""
+    free of a model-catalogue dependency. None = leave the body untouched.
+
+    `query` is what the client wrote after the "?". `path` never holds it, so
+    everything that looks at the path sees the path alone."""
     check_request_size(profile, inbound_body)
 
     headers = {k: v for k, v in inbound_headers.items() if k.lower() not in _STRIPPED_INBOUND_HEADERS}
@@ -213,6 +217,8 @@ def build_upstream_request(
                                                                                      base.port):
         activity.record("error", "Request refused: target outside the Profile's host", meta=repr(path[:200]))
         raise ValueError("the request target must be a path on the Profile's own host")
+    if query:
+        url += f"?{query}"
     return UpstreamRequest(url=url, method=method, headers=headers, body=body,
                            allow_http=profile.kind == "api")
 

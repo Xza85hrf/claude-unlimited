@@ -41,6 +41,12 @@ def test_api_profile_with_no_base_url_defaults_to_anthropic():
     assert resolve_base_url(p) == ANTHROPIC_DEFAULT_BASE_URL
 
 
+def test_the_query_goes_after_the_path_of_a_base_url():
+    req = build_upstream_request(api_profile(base_url="https://gw.example/anthropic/"), "k", "GET", "/v1/files", {}, b"",
+                                 query="after_id=x&limit=5")
+    assert req.url == "https://gw.example/anthropic/v1/files?after_id=x&limit=5"
+
+
 def test_strips_inbound_credential_and_hop_by_hop_headers():
     p = oauth_profile()
     req = build_upstream_request(

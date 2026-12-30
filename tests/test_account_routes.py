@@ -7,6 +7,7 @@ import pytest
 
 import claude_unlimited.daemon as daemon
 from claude_unlimited import placeholder_token
+from claude_unlimited.config import Pool, Profile, save_pool
 from test_daemon_proxy_e2e import fake_response, running_proxy_server  # noqa: F401
 
 
@@ -30,6 +31,8 @@ def sent(running_proxy_server, monkeypatch):  # noqa: F811
     ("GET", "/%61pi/oauth/profile"), ("GET", "/%2561pi/oauth/profile"), ("GET", "/v1/%6frganizations/me"),
     ("GET", "/v1/messages/../organizations/me"), ("GET", "/x/../api/oauth/profile"), ("GET", "/v1//organizations/me"),
     ("POST", "/v1/organizations/users"), ("GET", "/v1/..%2fapi/oauth/profile"),
+    ("GET", "/v1/organizations?limit=1"), ("GET", "/v1/organizations/me?x=/v1/messages"), ("GET", "/%61pi?/../v1/files"),
+    ("POST", "/v1/organizations?beta=true"),
 ])
 def test_an_account_route_is_not_relayed(running_proxy_server, sent, method, path):  # noqa: F811
     status, body = _ask(running_proxy_server, method, path)
@@ -46,7 +49,18 @@ def test_an_account_route_is_not_relayed_with_a_body_in_chunks(running_proxy_ser
 @pytest.mark.parametrize("method,path", [
     ("POST", "/v1/messages?beta=true"), ("POST", "/v1/messages/count_tokens"), ("GET", "/v1/models?limit=1000"),
     ("GET", "/v1/files"), ("GET", "/v1/organizations_of_mine"), ("GET", "/v1/skills"),
+    ("GET", "/v1/files?after_id=a%20b&x=c?d"), ("GET", "/v1/files?x=/../organizations/me"),
 ])
 def test_what_claude_code_calls_is_still_relayed(running_proxy_server, sent, method, path):  # noqa: F811
     assert _ask(running_proxy_server, method, path)[0] == 200
-    assert sent == ["https://api.anthropic.com" + path.partition("?")[0]]
+    assert sent == ["https://api.anthropic.com" + path]
+
+
+def test_a_query_does_not_change_what_a_request_is(running_proxy_server, sent):  # noqa: F811
+    # A ChatGPT account has no such routes: both are answered here.
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="codex", automatic=True, enabled=True)]))
+    status, body = _ask(running_proxy_server, "POST", "/v1/messages/count_tokens?beta=true")
+    assert status == 200 and json.loads(body)["input_tokens"] > 0
+    status, body = _ask(running_proxy_server, "GET", "/v1/models?limit=1000")
+    assert status == 200 and json.loads(body)["data"]
+    assert sent == []
