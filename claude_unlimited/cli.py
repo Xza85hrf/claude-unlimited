@@ -184,10 +184,11 @@ def doctor(port: int = DEFAULT_PORT) -> int:
     if len(on_path) == 2:
         print("CLI launchers: OK — claude-unlimited and cu both on PATH")
     else:
+        # Not a failure: everything works by its full path, and install.sh
+        # registers no service when doctor fails.
         missing = [n for n in ("claude-unlimited", "cu") if n not in on_path]
         print(f"CLI launchers: {', '.join(on_path) or 'none'} on PATH — "
               f"{', '.join(missing)} missing (ensure ~/.local/bin is on your PATH)")
-        ok = False
 
     ok = _check_live_proxy(port) and ok
     # Optional (issue #7): only worth a line when someone could use it.

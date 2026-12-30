@@ -137,6 +137,21 @@ def test_doctor_names_an_unreadable_config_and_checks_the_rest(env, tmp_path, ca
     assert "Live proxy:" in out and "Background service:" in out and "NEEDS ATTENTION" in out
 
 
+@pytest.mark.parametrize("found, missing", [([], "claude-unlimited, cu missing"), (["claude-unlimited"], "— cu missing")])
+def test_doctor_names_a_launcher_that_is_not_on_PATH_without_failing(env, monkeypatch, capsys, found, missing):
+    """install.sh stops at a failed doctor, before it registers the service."""
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}" if name in found else None)
+    assert cli.doctor(env) == 0
+    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("CLI launchers:"))
+    assert missing in line and "~/.local/bin" in line
+
+
+def test_doctor_still_fails_for_another_fault_when_the_launchers_are_not_on_PATH(env, monkeypatch, tmp_path):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    (tmp_path / "config.json").write_text("[]")
+    assert cli.doctor(env) == 1
+
+
 def test_doctor_says_how_to_start_a_stopped_daemon(env, capsys):
     assert cli.doctor(env) == 0
     assert f"Live proxy: not running on port {env} — start it with `claude-unlimited start --port {env}`" \
