@@ -170,7 +170,7 @@ _MODEL_SUBSTITUTION_LOCK = threading.Lock()
 # search. The dot in a version (grok-4.5, qwen2.5) is none, one in a lone
 # number (64.0) still is.
 _MODEL_REJECTION_PATTERN = re.compile(
-    r"model(?:[^.]|[a-z]-?\d+\.(?=\d)){0,80}?(not supported|not found|does not exist|no longer|"
+    r"model(?:[^.]|[a-z]-?\d+(?:\.\d+){0,3}\.(?=\d)){0,80}?(not supported|not found|does not exist|no longer|"
     r"deprecat|retired|unavailable|invalid)"
     r"|(unsupported|unknown|invalid|deprecated)[^.]{0,40}?model"
     r"|model_not_found",

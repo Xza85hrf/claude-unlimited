@@ -246,7 +246,7 @@ def _delete_credential(p: Profile) -> None:
     credential may still be in it then, and no Profile names it any more."""
     try:
         secret_store.delete_token(p.id)
-    except RuntimeError as exc:   # every backend's SecretStoreError
+    except RuntimeError as exc:   # SecretStoreError; the macOS store raises none here
         activity.record("error", f"{p.name} — its credential may still be in the keystore", meta=str(exc)[:200])
 
 

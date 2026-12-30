@@ -177,6 +177,7 @@ def test_only_a_model_of_the_provider_is_replaced_on_the_users_own_server(monkey
         "models/gemini-3.8-flash is not found for API version v1beta, or is not supported for generateContent."}}),
     ("grok", "grok-4.5", 404, {"code": "not-found", "error":
         "The model grok-4.5 does not exist or your team does not have access to it."}),
+    ("grok", "grok-4.20.1", 404, {"error": "The model `grok-4.20.1` does not exist."}),
     ("codex", "gpt-6.1-sol", 400, {"error": {"message": "The model gpt-6.1-sol has been retired."}}),
     ("codex", "some-vendor/big-v12.5:free", 404, {"error": {"message":
         "The model `some-vendor/big-v12.5:free` is no longer served."}}),

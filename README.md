@@ -463,9 +463,10 @@ go straight to the model that works. A 403 that does not say the model is missin
 allowed (a flagged request, a spent key limit) moves only that one request to the default
 model. A "prompt is too long" error is never mistaken for a refused model.
 
-When the server answers that its model cannot read images, the request is sent once more with a
-short note in place of each image. The image stays in the conversation, so it is there again when
-another account with a model that reads images takes over.
+When the server answers that its model cannot read images (so far the two wordings of Ollama are
+recognised), the request is sent once more with a short note in place of each image. The image
+stays in the conversation, so it is there again when another account with a model that reads
+images takes over.
 
 Some model servers cannot take a PDF, an image given by a URL, or a forced tool call: they
 drop it without a word or refuse the request. Turn on **Tell the model what was left out** on

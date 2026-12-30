@@ -280,7 +280,7 @@ def test_a_slow_codex_error_arrives_with_anthropics_type(running_proxy_server, f
     # The 200 is already out here, so the type is all that says what happened.
     released = threading.Event()
 
-    class SlowConnection(FakeHTTPSConnection):
+    class SlowConnection(FakeHTTPSConnection, http.client.HTTPSConnection):   # urllib reads attributes of the real class
         def getresponse(self):
             released.wait(5)
             return FakeHTTPResponse(

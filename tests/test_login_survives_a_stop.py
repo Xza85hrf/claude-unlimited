@@ -261,8 +261,11 @@ def test_a_late_save_leaves_no_login_of_an_account_removed_meanwhile(monkeypatch
         held.stored = blob
     monkeypatch.setattr(profile_repo.secret_store, "set_token", prompt)
     monkeypatch.setattr(profile_repo.secret_store, "delete_token", lambda profile_id: setattr(held, "stored", None))
+    lines = []
+    monkeypatch.setattr(activity, "record", lambda *a, **k: lines.append(a[1]))
     assert unsaved_credentials.save_held(5) == []
     assert held.stored is None
+    assert lines and not [text for text in lines if "saved" in text]
 
 
 def test_a_stop_that_could_not_save_says_which_account(monkeypatch, held):

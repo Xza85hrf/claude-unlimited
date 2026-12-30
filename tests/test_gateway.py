@@ -3025,7 +3025,7 @@ def test_a_400_that_only_mentions_the_word_model_is_not_a_refusal(pool_env):
 _IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
 # Both from Ollama 0.40.21: a model from its cloud, and a local one.
 _CLOUD_SAYS = ("messages.0.content.1.image: nemotron-3-ultra cannot read images; tell the user, and read the file "
-               "again if the session switches to a model that can (ref: e276f4b0-13f4-4982-ac8d-64a4717167bb)")
+               "again if the session switches to a model that can (ref: 00000000-0000-4000-8000-000000000000)")
 _LOCAL_SAYS = "Multimodal data provided, but model does not support multimodal requests."
 
 

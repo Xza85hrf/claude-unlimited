@@ -124,7 +124,9 @@ def newer_than(profile_id: str, refresh_token: Optional[str],
         except Exception:  # noqa: BLE001 - still held, tried again later
             return held.blob
         forget(profile_id)
-    activity.record("config", f"{held.name} — refreshed credential saved")
+    from . import profiles
+    if not profiles.was_removed(profile_id):   # else the save deleted it again
+        activity.record("config", f"{held.name} — refreshed credential saved")
     return held.blob
 
 
