@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
@@ -196,7 +197,7 @@ def list_events() -> list[UsageEvent]:
     needs and what the pure helpers below take — but it is the wrong thing to
     call on a path that runs once a second (see the store-backed aggregates
     further down, which do the same work in SQL and allocate nothing)."""
-    return [_event_from_row(r) for r in db.query("SELECT * FROM usage_event ORDER BY id")]
+    return [_event_from_row(r) for r in db.read("SELECT * FROM usage_event ORDER BY id")]
 
 
 def reset() -> None:
@@ -212,6 +213,11 @@ def reset() -> None:
 # garbage collection and a Dashboard that took seconds to answer. The
 # aggregation is SQL's job; the pure helpers above stay for callers that
 # genuinely need the events themselves.
+
+# A failed build of the rollup is not repeated sooner than this. Routing asks
+# for these totals on every request, and each try is a pass over the table.
+ROLLUP_RETRY_SECONDS = 5.0
+
 
 def _month_start_utc() -> str:
     """When this calendar month began (local time, like every other figure
@@ -236,11 +242,16 @@ class _Rollup:
     It is rebuilt from scratch, once, on first use, when a new month begins,
     and whenever rows may have been changed or removed rather than appended
     (`db.usage_epoch()`), so it can never drift from the table.
+
+    When the store cannot be read, snapshot() raises db.StoreError. A build
+    that failed is not kept: remembering it as "no history" would show every
+    total as zero, and read every token budget as unused, until a restart.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._key = None
+        self._failed: Optional[tuple] = None     # (key, retry not before, error) of a failed build
         self._last_id = 0
         self._by_profile: dict[str, list] = {}   # id -> [tokens, cost, priced rows]
         self._by_project: dict[str, list] = {}
@@ -253,11 +264,18 @@ class _Rollup:
             month_start = _month_start_utc()
             key = (db.path(), db.usage_epoch(), month_start)
             if key != self._key:
+                if self._failed and self._failed[0] == key and time.monotonic() < self._failed[1]:
+                    raise db.StoreError(self._failed[2])
+                self._key = None
                 self._month_start = month_start
-                self._rebuild()
-                self._key = key
+                try:
+                    self._rebuild()
+                except db.StoreError as exc:
+                    self._failed = (key, time.monotonic() + ROLLUP_RETRY_SECONDS, str(exc))
+                    raise
+                self._key, self._failed = key, None
             else:
-                self._fold(db.query(
+                self._fold(db.read(
                     """SELECT id, profile_id, project_id, model, requested_model, ts,
                               COALESCE(datetime(ts), '') AS dts,
                               input_tokens + output_tokens AS tokens, cost_usd
@@ -277,24 +295,24 @@ class _Rollup:
         self._by_profile, self._by_project, self._latest = {}, {}, {}
         self._month_cost = {}
         self._last_id = 0
-        top = db.query("SELECT MAX(id) AS top FROM usage_event")
+        top = db.read("SELECT MAX(id) AS top FROM usage_event")
         top_id = (top[0]["top"] or 0) if top else 0
         if not top_id:
             return
         # Bounded by id so a row written mid-rebuild is folded exactly once, by
         # the next incremental call, not counted here and again there.
-        for r in db.query(
+        for r in db.read(
                 """SELECT profile_id, SUM(input_tokens + output_tokens) AS tokens,
                           COALESCE(SUM(cost_usd), 0.0) AS cost, COUNT(cost_usd) AS priced
                      FROM usage_event WHERE id <= ? GROUP BY profile_id""", (top_id,)):
             self._by_profile[r["profile_id"]] = [r["tokens"] or 0, r["cost"], r["priced"]]
-        for r in db.query(
+        for r in db.read(
                 """SELECT project_id, SUM(input_tokens + output_tokens) AS tokens,
                           COALESCE(SUM(cost_usd), 0.0) AS cost, COUNT(cost_usd) AS priced
                      FROM usage_event WHERE id <= ? AND project_id IS NOT NULL AND project_id != ''
                     GROUP BY project_id""", (top_id,)):
             self._by_project[r["project_id"]] = [r["tokens"] or 0, r["cost"], r["priced"]]
-        for r in db.query(
+        for r in db.read(
                 """SELECT profile_id, SUM(cost_usd) AS cost FROM usage_event
                     WHERE id <= ? AND cost_usd IS NOT NULL AND datetime(ts) >= ?
                     GROUP BY profile_id""", (top_id, self._month_start)):
@@ -302,7 +320,7 @@ class _Rollup:
         # Ordered by `datetime(ts)`, not by the raw string: SQLite normalizes an
         # ISO-8601 timestamp's offset to UTC there, so a row imported from the
         # old JSONL log with a local offset cannot sort ahead of a newer UTC one.
-        for r in db.query(
+        for r in db.read(
                 """SELECT id, profile_id, ts, model, requested_model, project_id,
                           COALESCE(datetime(ts), '') AS dts FROM (
                        SELECT id, profile_id, ts, model, requested_model, project_id,
@@ -370,14 +388,14 @@ _RANGE_PREFILTER_MARGIN = timedelta(hours=26)
 
 def event_count() -> int:
     """How many events the store holds, counted in SQL."""
-    rows = db.query("SELECT COUNT(*) AS n FROM usage_event")
+    rows = db.read("SELECT COUNT(*) AS n FROM usage_event")
     return int(rows[0]["n"]) if rows else 0
 
 
 def history_begins_at() -> Optional[str]:
     """history_begins() without reading the table: the oldest event's
     timestamp, or None when nothing is recorded."""
-    rows = db.query("SELECT ts FROM usage_event ORDER BY datetime(ts) ASC, id ASC LIMIT 1")
+    rows = db.read("SELECT ts FROM usage_event ORDER BY datetime(ts) ASC, id ASC LIMIT 1")
     return rows[0]["ts"] if rows else None
 
 
@@ -389,7 +407,7 @@ def events_in_last_days(days: int) -> list[UsageEvent]:
     cutoff = (datetime.combine(start, datetime.min.time()).astimezone()
               - _RANGE_PREFILTER_MARGIN).astimezone(timezone.utc).isoformat()
     return [_event_from_row(r) for r in
-            db.query("SELECT * FROM usage_event WHERE ts >= ? ORDER BY id", (cutoff,))]
+            db.read("SELECT * FROM usage_event WHERE ts >= ? ORDER BY id", (cutoff,))]
 
 
 # The columns a pre-aggregated row must agree on before two requests can be
@@ -435,7 +453,7 @@ def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None) ->
             eco_split=(r["eco_input"] or 0.0, r["eco_write"] or 0.0, r["eco_read"] or 0.0),
             merged_requests=int(r["merged_requests"]),
         )
-        for r in db.query(
+        for r in db.read(
             f"""SELECT strftime('%Y-%m-%dT%H:%M:00+00:00', ts) AS bucket_ts,
                        profile_id, project_id, model, requested_model, eco_mode, speech_mode,
                        SUM(input_tokens)  AS input_tokens,
@@ -492,7 +510,7 @@ def events_since(range_key: str) -> list[UsageEvent]:
         return list_events()
     cutoff = (datetime.now(timezone.utc) - delta - _RANGE_PREFILTER_MARGIN).isoformat()
     candidates = [_event_from_row(r) for r in
-                  db.query("SELECT * FROM usage_event WHERE ts >= ? ORDER BY id", (cutoff,))]
+                  db.read("SELECT * FROM usage_event WHERE ts >= ? ORDER BY id", (cutoff,))]
     return filter_events_since(candidates, range_key)
 
 

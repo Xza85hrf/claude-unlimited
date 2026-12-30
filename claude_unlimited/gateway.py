@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterator, Optional
 from urllib.parse import urlparse
 
-from . import activity, codex_cli, eco, eco_forms, grok_cli, grok_observation, refresh_backoff, responses_backend, gpt_windows, media_budget, speech, connectors, notifications, oauth_credential, oauth_login, openai_bridge, openai_credential, openai_models, openai_observation, openai_translate, project_attribution, project_usage, runtime_state, secret_store, unsaved_credentials, usage_history, usage_probe, usage_tracking
+from . import activity, codex_cli, db, eco, eco_forms, grok_cli, grok_observation, refresh_backoff, responses_backend, gpt_windows, media_budget, speech, connectors, notifications, oauth_credential, oauth_login, openai_bridge, openai_credential, openai_models, openai_observation, openai_translate, project_attribution, project_usage, runtime_state, secret_store, unsaved_credentials, usage_history, usage_probe, usage_tracking
 from . import credential_text
 from . import profiles as profile_repo
 from .config import Pool, Profile, load_pool
@@ -1102,6 +1102,9 @@ class Gateway:
         # using" rather than "a request happened to be running a moment
         # ago."
         self._last_active: dict[str, float] = {}
+        # Profiles the last sync found over their token budget, so one whose
+        # budget is then removed is not left out as if its quota were spent.
+        self._over_budget: set = set()
         # Per-Profile throttle for _maybe_check_oauth_credential — maps
         # profile id to the monotonic time before which another refresh
         # attempt must not be made. That method does a real secret_store
@@ -1157,23 +1160,34 @@ class Gateway:
         # the user's whole history.
         tokens_by_profile = None
         if any(_bills_per_token(p) and p.token_threshold for p in pool.profiles):
-            tokens_by_profile = usage_history.totals_by_profile()
+            try:
+                tokens_by_profile = usage_history.totals_by_profile()
+            except db.StoreError:
+                pass  # unknown, which _over_token_budget holds; asked again on the next tick
 
         def _over_token_budget(p: Profile) -> bool:
-            if not _bills_per_token(p) or not p.token_threshold or tokens_by_profile is None:
+            if not _bills_per_token(p) or not p.token_threshold:
                 return False
+            if tokens_by_profile is None:
+                # The user set this cap to stop spending. While the count
+                # cannot be read, serving would be spending without it.
+                return True
             return tokens_by_profile.get(p.id, {}).get("tokens", 0) >= p.token_threshold
 
         # monthly_budget_cap works the same way, in dollars and per calendar
         # month: the Profile returns when the month turns, or as soon as the
         # cap is raised or removed.
         capped = [p for p in pool.profiles if p.enabled and _bills_per_token(p) and p.monthly_budget_cap]
-        month_cost = usage_history.month_cost_by_profile() if capped else {}
+        try:
+            month_cost = usage_history.month_cost_by_profile() if capped else {}
+        except db.StoreError:
+            month_cost = None  # unknown, so held, like the token budget
         was_over_cap = self._over_monthly_cap
-        self._over_monthly_cap = {p.id for p in capped if month_cost.get(p.id, 0.0) >= p.monthly_budget_cap}
+        self._over_monthly_cap = {p.id for p in capped
+                                  if month_cost is None or month_cost.get(p.id, 0.0) >= p.monthly_budget_cap}
         for p in capped:
             if p.id in self._over_monthly_cap and p.id not in was_over_cap:
-                self._notify_monthly_cap_reached(p, month_cost[p.id], pool)
+                self._notify_monthly_cap_reached(p, month_cost[p.id] if month_cost is not None else None, pool)
 
         for p in pool.profiles:
             if p.id not in self._runtime:
@@ -1186,6 +1200,7 @@ class Gateway:
                     # EXHAUSTED's own state comment already calls it out as
                     # exactly this: "explicit hard quota".
                     state = ProfileState.EXHAUSTED
+                    self._over_budget.add(p.id)
                     self._notify_token_budget_exhausted(p, tokens_by_profile, pool)
                 if p.id in self._over_monthly_cap:
                     state = ProfileState.EXHAUSTED
@@ -1235,6 +1250,8 @@ class Gateway:
             else:
                 rt = self._runtime[p.id]
                 new_state = rt.state
+                was_over_budget = p.id in self._over_budget
+                self._over_budget.discard(p.id)
                 credential_refreshed = (
                     p.credential_updated_at is not None and p.credential_updated_at != rt.credential_seen
                 )
@@ -1274,14 +1291,16 @@ class Gateway:
                     # real request notices.
                     new_state = ProfileState.ELIGIBLE
                 elif (rt.state == ProfileState.EXHAUSTED and _bills_per_token(p)
-                        and p.token_threshold and not _over_token_budget(p)):
+                        and (p.token_threshold or was_over_budget) and not _over_token_budget(p)):
                     # Same idea for a token-budget-triggered EXHAUSTED —
                     # raising token_threshold above the current lifetime
-                    # usage recovers it immediately.
-                    new_state = ProfileState.ELIGIBLE
+                    # usage recovers it immediately, and so does removing it,
+                    # or a count that can be read again. Back to the cooldown
+                    # it was in, if there was one: the budget only covered it.
+                    new_state = ProfileState.COOLDOWN if rt.cooldown_until is not None else ProfileState.ELIGIBLE
                 elif (rt.state == ProfileState.EXHAUSTED and p.id in was_over_cap
                         and p.id not in self._over_monthly_cap):
-                    new_state = ProfileState.ELIGIBLE
+                    new_state = ProfileState.COOLDOWN if rt.cooldown_until is not None else ProfileState.ELIGIBLE
                 # An AUTH_INVALID Profile that self-recovered via its
                 # refresh_token is already ELIGIBLE in self._runtime by now:
                 # _run_due_credential_checks applied it before this sync, so
@@ -1313,6 +1332,7 @@ class Gateway:
                     if new_state != ProfileState.EXHAUSTED:
                         self._notify_token_budget_exhausted(p, tokens_by_profile, pool)
                     new_state = ProfileState.EXHAUSTED
+                    self._over_budget.add(p.id)
                 over_cap = p.id in self._over_monthly_cap and new_state != ProfileState.AUTH_INVALID
                 if over_cap:
                     new_state = ProfileState.EXHAUSTED
@@ -1400,8 +1420,15 @@ class Gateway:
         moment new_state is about to become EXHAUSTED, not on every sync
         while it stays there) — same "needs_attention" category
         AUTH_INVALID already uses, since both mean "this Profile needs a
-        real user action before it'll be picked again"."""
-        used = tokens_by_profile.get(p.id, {}).get("tokens", 0) if tokens_by_profile else 0
+        real user action before it'll be picked again". A count that cannot
+        be read (None) is the exception: nothing to do but wait, and it is
+        picked again as soon as the count is back."""
+        if tokens_by_profile is None:
+            text = f"{p.name} is held: its token count cannot be read, so its token budget cannot be checked"
+            activity.record("error", text, meta="excluded from rotation until the usage store can be read again")
+            notifications.notify_if_enabled("needs_attention", "Claude Unlimited", f"{text}.", pool.settings)
+            return
+        used = tokens_by_profile.get(p.id, {}).get("tokens", 0)
         activity.record("error", f"{p.name} hit its token budget",
                          meta=f"{used}/{p.token_threshold} tokens — excluded from rotation")
         notifications.notify_if_enabled(
@@ -1409,7 +1436,12 @@ class Gateway:
             f"{p.name} hit its token budget ({used}/{p.token_threshold}) — excluded from rotation.", pool.settings)
 
     @staticmethod
-    def _notify_monthly_cap_reached(p: Profile, cost: float, pool: Pool) -> None:
+    def _notify_monthly_cap_reached(p: Profile, cost: Optional[float], pool: Pool) -> None:
+        if cost is None:
+            text = f"{p.name} is held: its cost this month cannot be read, so its monthly budget cap cannot be checked"
+            activity.record("error", text, meta="excluded from rotation until the usage store can be read again")
+            notifications.notify_if_enabled("needs_attention", "Claude Unlimited", f"{text}.", pool.settings)
+            return
         amounts = f"${cost:.2f} of ${p.monthly_budget_cap:.2f}"
         activity.record("error", f"{p.name} hit its monthly budget cap",
                          meta=f"{amounts} — excluded from rotation until next month")
