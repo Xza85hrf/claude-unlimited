@@ -7,7 +7,7 @@ const vm = require('vm');
 
 const root = path.resolve(__dirname, '..', '..', 'claude_unlimited');
 const en = JSON.parse(fs.readFileSync(path.join(root, 'locales', 'en.json'), 'utf8'));
-const src = fs.readFileSync(path.join(root, 'static', 'app.js'), 'utf8');
+const src = ['theme.js', 'app.js'].map((file) => fs.readFileSync(path.join(root, 'static', file), 'utf8')).join('\n');
 
 const els = {};
 function makeEl(id) {

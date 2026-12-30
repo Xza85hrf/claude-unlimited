@@ -5,7 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const src = fs.readFileSync(path.resolve(__dirname, '..', '..', 'claude_unlimited', 'static', 'app.js'), 'utf8');
+const src = ['theme.js', 'app.js'].map((file) =>
+  fs.readFileSync(path.resolve(__dirname, '..', '..', 'claude_unlimited', 'static', file), 'utf8')).join('\n');
 
 const listeners = {};   // what app.js puts on `document`
 const byId = {};

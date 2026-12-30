@@ -185,6 +185,7 @@ _DAEMON_STARTED_AT = datetime.now(timezone.utc)
 _STATIC_DIR = Path(__file__).parent / "static"
 _INDEX_HTML = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
 _APP_JS = (_STATIC_DIR / "app.js").read_text(encoding="utf-8")
+_THEME_JS = (_STATIC_DIR / "theme.js").read_text(encoding="utf-8")
 _FAVICON_SVG = (_STATIC_DIR / "favicon.svg").read_text(encoding="utf-8")
 # Vendored rather than loaded from a CDN: the Dashboard is loopback-only and
 # must keep working offline, and drawing a chart is no reason to tell a third
@@ -957,8 +958,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if path == "/app.js":
-            body = _APP_JS.encode("utf-8")
+        if path in ("/app.js", "/theme.js"):
+            body = (_APP_JS if path == "/app.js" else _THEME_JS).encode("utf-8")
             self.send_response(200)
             for k, v in _security_headers().items():
                 self.send_header(k, v)
