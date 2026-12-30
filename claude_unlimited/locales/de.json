@@ -161,6 +161,8 @@
   "modal.add_profile.type_import_name": "Aktuelle Anmeldung importieren",
   "modal.add_profile.type_import_desc": "Nutzt das bereits auf diesem Mac bei claude angemeldete Konto — keine erneute Anmeldung",
   "modal.add_profile.type_api_desc": "Anthropic-API oder ein beliebiges Anthropic-kompatibles Gateway",
+  "modal.add_profile.kind_ollama": "Ollama",
+  "modal.add_profile.type_ollama_desc": "Modelle auf diesem Computer. Trage das gewünschte unter „Modell erzwingen“ ein",
   "modal.add_profile.name_label": "Name",
   "modal.add_profile.name_placeholder": "Persönlicher Max",
   "modal.add_profile.kind_oauth": "Claude-Abonnement",

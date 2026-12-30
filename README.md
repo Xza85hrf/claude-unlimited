@@ -56,6 +56,7 @@ dashboard's activity log is the only place you'll find out it happened.
 | **[<img src="docs/logos/openai.png" height="14" alt=""> Add a ChatGPT / Codex subscription](#add-a-chatgpt--codex-subscription)** | One command |
 | **[Add a Grok subscription](#add-a-grok-supergrok-subscription)** | One command, with a risk to read first |
 | **[Add an API key](#add-an-api-key)** | Dashboard only |
+| **[Add Ollama](#add-ollama)** | Dashboard only, models on your own computer |
 | **[Add a Gemini API key](#add-a-gemini-api-key)** | Dashboard only, billed per token |
 | **[Models parity](#which-gpt-model-runs-your-claude-model)** | Which GPT, Grok or Gemini model runs each Claude model |
 | **[Usage](#usage)** | Daily driving |
@@ -502,6 +503,28 @@ profile that can serve is never taken out, and a read that fails while the serve
 answering a request of yours is not counted. Leave the field blank and nothing is sent.
 
 All five fields are empty by default, and an empty field changes nothing.
+
+---
+
+## Add Ollama
+
+🦙 **Models on your own computer**
+
+Open **http://127.0.0.1:4317/** → **Add profile** → **Ollama**. It is the API endpoint form with
+the Base URL `http://localhost:11434` and a placeholder key filled in: the form asks for a key,
+Ollama does not. For an Ollama on another computer, change the Base URL.
+
+- **Name the model.** Put one that `ollama list` shows into **Force model**. Claude Code asks for
+  Claude's model names, and Ollama answers "not found" to a name it does not have.
+- **Fill in the context window.** When a conversation is longer than the model's window, Ollama
+  leaves out the oldest messages and answers as if nothing were missing. `ollama ps` shows the
+  window of a loaded model under CONTEXT. With that number in **Context window**, in the profile's
+  edit dialog, such a conversation goes to another account, or Claude Code is asked to compact.
+  Fill in **Max output tokens** too, or 32,000 tokens are kept free for the reply. Use a window of
+  about 32,000 tokens or more with room for the reply: the dialog refuses a window that leaves
+  less than 10,000 tokens for the prompt, but Claude Code's own instructions and tools take more,
+  and it then refuses to send even a short prompt. `OLLAMA_CONTEXT_LENGTH` raises the window when
+  you start the Ollama server.
 
 ---
 

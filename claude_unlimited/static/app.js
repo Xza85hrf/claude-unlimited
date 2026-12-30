@@ -3836,9 +3836,27 @@ function renderDetailTagRow() {
   });
 }
 
+// "Ollama" is the API endpoint form with these filled in. Ollama reads no key,
+// but the form has to have one.
+const OLLAMA_FIELDS = { f_base_url: 'http://localhost:11434', f_credential: 'no-key-needed' };
+let _ollamaChosen = false;
+
+function fillInOllama(chosen) {
+  if (chosen === _ollamaChosen) return;   // a second click keeps what was edited since
+  _ollamaChosen = chosen;
+  for (const [id, value] of Object.entries(OLLAMA_FIELDS)) {
+    const field = document.getElementById(id);
+    if (chosen) field.value = value;
+    // Taken out again, or a key typed for another choice would go to this address.
+    else if (field.value === value) field.value = '';
+  }
+}
+
 function selectType(type) {
-  _selectedType = type;
   document.querySelectorAll('.type-card').forEach((card) => card.classList.toggle('sel', card.dataset.typeCard === type));
+  fillInOllama(type === 'ollama');
+  if (type === 'ollama') type = 'api';
+  _selectedType = type;
   document.getElementById('importPane').style.display = type === 'import' ? '' : 'none';
   document.getElementById('oauthAddAccountPane').style.display = type === 'oauth' ? '' : 'none';
   const oauthToken = type === 'oauth' && _selectedOauthMethod === 'token';
