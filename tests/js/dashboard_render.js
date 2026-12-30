@@ -50,6 +50,7 @@ const sandbox = {
   fetch: async (url, opts = {}) => {
     calls.push({ url, method: opts.method || 'GET', body: opts.body || null });
     const hit = await responses[url];
+    if (hit?.json) return { ok: false, status: 502, json: hit.json };
     return { ok: !!hit, status: hit ? 200 : 404, json: async () => hit || { error: 'offline' } };
   },
 };
@@ -187,6 +188,7 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     await run(code);
     return JSON.parse(calls.find((c) => c.method === method)?.body || '{}').note_left_out;
   };
+  delete responses['/api/profiles/a1'];   // a save that is refused leaves the dialog open
   run(`openProfileDetailModal('c1')`);   // a step above has opened another one
   out.note_left_out = { codex: noteRow() };
   run(`_lastProfiles = ${JSON.stringify([grok, codex, local])}`);
@@ -401,6 +403,7 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     got.switch_failed = seen();
   }
   // The project card is drawn from the Usage summary, so it follows the chosen period.
+  run(`_usageRange = '1w'`);
   responses['/api/usage/summary?range=1w'] = {
     range: '1w', daily_totals: [], daily_totals_by_profile: [], profile_colors: {}, profile_names: {}, model_split: [],
     hourly_histogram: [], cost_by_profile: {},
