@@ -30,6 +30,11 @@ def test_cost_chart_labels_keep_bucket_dates_in_a_negative_utc_offset(rendered):
     assert rendered["stats_labels"] == rendered["expected_stats_labels"]
 
 
+def test_the_cost_chart_names_its_peak_over_all_lines(rendered):
+    assert "Cost over time peak $5.25 " in rendered["stats_two_lines"]   # the 27th; no single line is that high
+    assert "Cost over time By model" in rendered["stats_unpriced"]       # nothing to name
+
+
 def test_a_grok_card_names_its_tier_and_weekly_window_like_a_codex_one(rendered):
     assert "SuperGrok Lite" in rendered["grok_card"]
     assert "7d weekly" in rendered["grok_card"] and "exhausted" in rendered["grok_card"]
