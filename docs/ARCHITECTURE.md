@@ -67,6 +67,8 @@ kind is not verified on the others — this is the project's most repeated defec
 - `media_budget.py` — before that 413, trims the oldest base64 images/documents in a
   `/v1/messages` history to a short text note until the body fits, so a screenshot-heavy
   session keeps its recent images. Never touches text or the latest message.
+  Also puts such a note in place of every image, the latest message included, when a model
+  server says that its model cannot read images.
 - `openai_bridge.py` — the codex path: owns its own HTTPS call and response translation.
 - `codex_cli.py` — the other direction: OpenAI's own `codex` CLI served from the pool's
   ChatGPT-subscription accounts (`cu codex`, `/codex/v1`). A passthrough, not a

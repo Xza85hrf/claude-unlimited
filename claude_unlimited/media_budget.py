@@ -15,12 +15,16 @@ intact; the 413 stays as the fallback for a body this cannot fit.
     cut-off moves every few MB of growth rather than every turn: each move
     rewrites the prompt prefix and costs a prompt-cache miss. Deterministic,
     so the same history always yields the same body.
+
+without_images() leaves the same kind of note for another reason: a server
+whose model cannot read images.
 """
 
 from __future__ import annotations
 
 import json
 import math
+from typing import Callable, Optional
 
 TRIM_STEP_BYTES = 4 * 1024 * 1024
 
@@ -30,6 +34,9 @@ OMITTED_TEXT = ("[An earlier {kind} was removed here to keep the request under t
                 "provider's size limit and is no longer visible. Do not make claims about "
                 "its contents from memory. If it is still needed, capture or read it again, "
                 "or ask the user to re-attach it.]")
+UNREADABLE_IMAGE_TEXT = ("[An image was attached here, but this model cannot read images, so it was left "
+                         "out of the request. Do not make claims about its contents from memory; if it "
+                         "matters, tell the user.]")
 
 
 def fit_body(body: bytes, limit: int) -> bytes:
@@ -47,7 +54,7 @@ def fit_body(body: bytes, limit: int) -> bytes:
     if not isinstance(messages, list) or len(messages) < 2:
         return body
 
-    candidates = _media(messages[:-1])
+    candidates = _media(messages[:-1], _is_base64_media)
     if not candidates:
         return body
 
@@ -58,10 +65,7 @@ def fit_body(body: bytes, limit: int) -> bytes:
             break
         block = blocks[i]
         freed += len(block["source"]["data"])
-        replacement = {"type": "text", "text": OMITTED_TEXT.format(kind=block["type"])}
-        if "cache_control" in block:
-            replacement["cache_control"] = block["cache_control"]
-        blocks[i] = replacement
+        blocks[i] = _note(block, OMITTED_TEXT.format(kind=block["type"]))
 
     try:
         return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -69,8 +73,30 @@ def fit_body(body: bytes, limit: int) -> bytes:
         return body
 
 
-def _media(messages: list) -> list[tuple[list, int]]:
-    """(containing list, index) of every base64 media block, oldest first."""
+def without_images(body: bytes) -> Optional[bytes]:
+    """`body` with a note in place of every image, or None when it has none."""
+    try:
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    messages = parsed.get("messages") if isinstance(parsed, dict) else None
+    images = _media(messages, lambda block: block.get("type") == "image") if isinstance(messages, list) else []
+    if not images:
+        return None
+    for blocks, i in images:
+        blocks[i] = _note(blocks[i], UNREADABLE_IMAGE_TEXT)
+    return json.dumps(parsed).encode("utf-8")
+
+
+def _note(block: dict, text: str) -> dict:
+    note = {"type": "text", "text": text}
+    if "cache_control" in block:
+        note["cache_control"] = block["cache_control"]
+    return note
+
+
+def _media(messages: list, wanted: Callable[[dict], bool]) -> list[tuple[list, int]]:
+    """(containing list, index) of every `wanted` block, oldest first."""
     found: list[tuple[list, int]] = []
 
     def walk(blocks) -> None:
@@ -81,7 +107,7 @@ def _media(messages: list) -> list[tuple[list, int]]:
                 continue
             if block.get("type") == "tool_result":
                 walk(block.get("content"))
-            elif _is_base64_media(block):
+            elif wanted(block):
                 found.append((blocks, i))
 
     for message in messages:
