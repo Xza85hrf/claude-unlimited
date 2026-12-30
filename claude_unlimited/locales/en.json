@@ -32,6 +32,7 @@
   "stats.history_begins": "History begins",
   "stats.rows_waiting": "Requests not in these figures yet: {n}. The usage database could not be written, so they are kept in memory until it can be.",
   "stats.rows_dropped": "Requests missing from these figures for good, because they could not be saved: {n} since the daemon started.",
+  "stats.load_failed": "Usage could not be loaded.",
   "nav.settings": "Settings",
   "topbar.add_profile": "Add profile",
   "panel.profiles": "Profiles",
