@@ -528,6 +528,10 @@ class ResponseTranslator:
     content_block_delta events as they arrive, never buffered to
     completion.
 
+    The Responses API has no stop sequences, so they are applied here: the
+    text ends before the first one, and the rest of the provider's answer is
+    read only for its usage.
+
     With parallel tool calls the provider may mix the events of several items,
     while an Anthropic stream has one block open at a time. The first open
     item goes out live; what arrives for a later one waits until the items
@@ -547,6 +551,9 @@ class ResponseTranslator:
     reasoning_items: list = field(default_factory=list)
     call_ids: list = field(default_factory=list)
     text: str = ""
+    stop_sequences: list = field(default_factory=list)
+    _held: str = ""                       # text that may be the start of one
+    _stopped_by: Optional[str] = None
 
     def anchors(self) -> list[str]:
         from .codex_state import anchor_for_call, anchor_for_text
@@ -554,6 +561,9 @@ class ResponseTranslator:
 
     def feed(self, event: dict) -> Iterator[bytes]:
         event_type = event.get("type", "")
+        if self._stopped_by is not None and event_type not in (
+                "response.completed", "response.incomplete", "response.failed", "error"):
+            return
         response = event.get("response") or {}
         if event_type == "response.created":
             yield from self._start_message(event)
@@ -616,6 +626,10 @@ class ResponseTranslator:
                                "The provider's stream ended before the answer was complete."})
 
     def _fail(self, error: dict) -> Iterator[bytes]:
+        if self._stopped_by is not None:
+            # The client already has the whole answer up to the stop.
+            yield from self._finish({}, stop_reason=None)
+            return
         self.finished = True
         # The client keeps nothing of this turn, so there is nothing to replay
         # its reasoning before.
@@ -703,6 +717,12 @@ class ResponseTranslator:
         each time it is done."""
         while self._blocks:
             block = self._blocks[0]
+            if block.kind == "text" and self.stop_sequences:
+                text = self._until_stop_sequence("".join(block.waiting), last=block.done)
+                block.waiting = [text] if text else []
+                if self._stopped_by is not None:
+                    block.done = True
+                    del self._blocks[1:]
             # Text is opened only once some arrives. A message item that
             # produces none — the model went straight to a tool call, or the
             # turn ended early — would otherwise become an empty text block,
@@ -726,6 +746,21 @@ class ResponseTranslator:
             if block.started:
                 yield self._sse("content_block_stop", {"type": "content_block_stop", "index": self._index})
             self._blocks.pop(0)
+
+    def _until_stop_sequence(self, text: str, *, last: bool) -> str:
+        """What of the text can go out now: up to a stop sequence, or up to
+        where one may have begun."""
+        text, self._held = self._held + text, ""
+        found = [(text.index(s), s) for s in self.stop_sequences if s in text]
+        if found:
+            end, self._stopped_by = min(found)
+        elif last:
+            end = len(text)
+        else:
+            end = len(text) - max((n for s in self.stop_sequences for n in range(1, len(s))
+                                   if text.endswith(s[:n])), default=0)
+            self._held = text[end:]
+        return text[:end]
 
     def _start_block(self, block: _Block) -> Iterator[bytes]:
         self._index += 1
@@ -762,10 +797,12 @@ class ResponseTranslator:
             cache_creation_input_tokens=0,
             reasoning_tokens=int(out_details.get("reasoning_tokens", 0) or 0),
         )
+        if self._stopped_by is not None:
+            stop_reason = "stop_sequence"
         final_stop_reason = stop_reason or ("tool_use" if self.call_ids else "end_turn")
         yield self._sse("message_delta", {
             "type": "message_delta",
-            "delta": {"stop_reason": final_stop_reason, "stop_sequence": None},
+            "delta": {"stop_reason": final_stop_reason, "stop_sequence": self._stopped_by},
             "usage": {"input_tokens": self.usage.input_tokens, "output_tokens": self.usage.output_tokens,
                       "cache_read_input_tokens": self.usage.cache_read_input_tokens,
                       "cache_creation_input_tokens": self.usage.cache_creation_input_tokens,
@@ -842,7 +879,9 @@ def assemble_message_from_sse(chunks: Iterator[bytes]) -> dict:
                 elif delta.get("type") == "input_json_delta":
                     partial_json.setdefault(index, []).append(delta.get("partial_json", ""))
             elif kind == "message_delta":
-                message["stop_reason"] = (event.get("delta") or {}).get("stop_reason", message["stop_reason"])
+                delta = event.get("delta") or {}
+                message["stop_reason"] = delta.get("stop_reason", message["stop_reason"])
+                message["stop_sequence"] = delta.get("stop_sequence")
                 message["usage"].update(event.get("usage") or {})
 
     if failure is not None or not started:

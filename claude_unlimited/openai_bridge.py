@@ -728,6 +728,9 @@ def run(profile: Profile, stored_credential: str, body: bytes,
 
     def _translated_chunks() -> Iterator[bytes]:
         translator = fmt.response_stream()
+        stops = anthropic_body.get("stop_sequences")
+        if isinstance(stops, list) and hasattr(translator, "stop_sequences"):   # Gemini has a field for them
+            translator.stop_sequences = [s for s in stops if isinstance(s, str) and s]
         buffer = b""
         terminal_event_seen = False
         try:
