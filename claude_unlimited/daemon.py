@@ -21,6 +21,7 @@ Security posture:
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
@@ -651,7 +652,7 @@ def _upstream_error_payload(result) -> dict:
     raw = b""
     try:
         raw = b"".join(result.body_chunks or [])
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         pass
     try:
         parsed = json.loads(raw)
@@ -1931,7 +1932,22 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if _wants_event_stream(method, path, body):
             self._serve_with_keepalive(serve)
             return
-        self._write_proxy_result(serve())
+        try:
+            result = serve()
+        except Exception:
+            self._answer_crash()
+            raise
+        self._write_proxy_result(result)
+
+    def _answer_crash(self) -> None:
+        """A request that failed on a bug of ours. A client told nothing sees
+        a dropped connection and blames its network. The caller raises on, so
+        the traceback still reaches the log."""
+        try:
+            self._send_json(500, {"type": "error", "error": {
+                "type": "api_error", "message": "[claude-unlimited] The request failed inside the proxy."}})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _read_cli_request(self, tool: str):
         """What `codex` and `grok` requests have in common: the local
@@ -2007,16 +2023,35 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            chunks, length = result.body_chunks, None
+            content_type = next((v.lower() for k, v in result.headers.items() if k.lower() == "content-type"), "")
+            if content_type.startswith("application/json"):
+                # Read to its end before the status goes out: half a JSON document
+                # sent as a 200 looks to the client like the whole answer.
+                try:
+                    chunks = [b"".join(chunks)]
+                except (OSError, http.client.HTTPException) as exc:
+                    activity.record("error", "The provider's answer was cut short", meta=type(exc).__name__)
+                    # An error that was cut short is still that error.
+                    status = result.status if result.status >= 400 else 502
+                    self._send_json(status, {"type": "error", "error": {
+                        "type": "overloaded_error" if status in (503, 529) else "api_error",
+                        "message": "[claude-unlimited] The provider's answer broke off before its end."}},
+                        extra_headers={k: v for k, v in result.headers.items() if k.lower() == "retry-after"})
+                    return
+                length = len(chunks[0])
             self.send_response(result.status)
             for k, v in result.headers.items():
                 if _relayed_header(k):
                     self.send_header(k, v)
             for k, v in _RELAYED_SECURITY_HEADERS.items():
                 self.send_header(k, v)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             try:
-                for chunk in result.body_chunks:
+                for chunk in chunks:
                     self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass  # client disconnected mid-stream
@@ -2059,6 +2094,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         threading.Thread(target=run, daemon=True, name="proxy-keepalive").start()
         if done.wait(_KEEPALIVE_AFTER_SECONDS):
             if "error" in box:
+                self._answer_crash()
                 raise box["error"]
             self._write_proxy_result(box["result"])
             return

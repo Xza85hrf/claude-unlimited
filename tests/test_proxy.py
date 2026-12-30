@@ -525,3 +525,94 @@ def test_cookies_proxy_credentials_and_our_own_marker_stay_here():
     for profile in (oauth_profile(), api_profile(base_url="https://gateway.example")):
         sent = build_upstream_request(profile, "sk-key-0001", "POST", "/v1/messages", {**ours, **theirs}, b"{}").headers
         assert not set(ours) & set(sent) and theirs.items() <= sent.items()
+
+
+# ---- answers the provider breaks off ---------------------------------------
+
+_BEGUN = (b'event: message_start\ndata: {"type":"message_start","message":{"stop_reason":null}}\n\n'
+          b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"half an ans"}}\n\n')
+_ENDED = (b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+          b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+_HALF_EVENT = b'event: content_block_delta\ndata: {"type":"content_blo'
+
+
+def _relayed(raw_response: bytes, path: str = "/v1/messages") -> bytes:
+    """What the relay yields for one raw HTTP response that the server sends
+    before it closes the connection."""
+    import socket
+    import threading
+
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            request = b""
+            while not request.endswith(b"\r\n\r\n{}"):   # closing on unread bytes resets the connection
+                request += conn.recv(65536)
+            conn.sendall(raw_response)
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        resp = upstream.send(UpstreamRequest(
+            method="POST", url=f"http://127.0.0.1:{listener.getsockname()[1]}{path}",
+            headers={}, body=b"{}", allow_http=True), timeout=5)
+        try:
+            return b"".join(resp.body_chunks)
+        finally:
+            resp.connection.close()
+    finally:
+        listener.close()
+
+
+def _response(framing: str, body: bytes, content_type: str = "text/event-stream") -> bytes:
+    head = f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n".encode()
+    if framing == "chunked":
+        return head + b"Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n" % (len(body), body)   # no last chunk
+    if framing == "length":
+        return head + b"Content-Length: %d\r\n\r\n%s" % (len(body) + 500, body)
+    return head + b"Connection: close\r\n\r\n" + body
+
+
+@pytest.mark.parametrize("framing", ["chunked", "length", "until close"])
+def test_a_stream_that_breaks_off_ends_with_an_error_event(framing):
+    """The client got its 200 and half an answer, and then nothing: no
+    message_stop, and no word that the rest is missing."""
+    import json
+    out = _relayed(_response(framing, _BEGUN + _HALF_EVENT))
+    assert out.startswith(_BEGUN)
+    # The unfinished event is dropped: glued to it, the error would be no event.
+    event, data = out[len(_BEGUN):].decode().strip().split("\n")
+    assert event == "event: error"
+    payload = json.loads(data.removeprefix("data: "))
+    assert (payload["type"], payload["error"]["type"]) == ("error", "api_error")
+    assert "before the answer was complete" in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("framing", ["chunked", "length", "until close"])
+@pytest.mark.parametrize("body", [
+    _BEGUN + _ENDED,
+    (_BEGUN + _ENDED).replace(b"\n", b"\r\n"),
+    _BEGUN + _ENDED[:-1],                                # the last blank line is missing
+    _BEGUN + b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n',
+])
+def test_a_stream_that_is_whole_is_relayed_byte_for_byte(framing, body):
+    assert _relayed(_response(framing, body)) == body
+
+
+def test_a_text_that_quotes_the_end_of_a_stream_does_not_end_it():
+    quoted = b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"{\\"type\\":\\"message_stop\\"}"}}\n\n'
+    assert b"event: error" in _relayed(_response("until close", _BEGUN + quoted))
+
+
+def test_a_content_type_in_capitals_is_an_event_stream_as_well():
+    assert b"event: error" in _relayed(_response("until close", _BEGUN, "Text/Event-Stream; Charset=UTF-8"))
+
+
+def test_an_event_stream_that_is_not_a_turns_is_not_judged_by_its_events():
+    assert _relayed(_response("until close", _BEGUN), path="/v1/other") == _BEGUN
+
+
+def test_a_json_body_shorter_than_announced_raises():
+    with pytest.raises(upstream.http.client.IncompleteRead):
+        _relayed(_response("length", b'{"content": [{"ty', "application/json"))

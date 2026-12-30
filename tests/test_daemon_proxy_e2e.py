@@ -1,8 +1,11 @@
+import http.client
 import json
 import logging
 import secrets
 import socket
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -470,3 +473,55 @@ def test_only_a_real_upstream_overload_is_reported_as_overloaded_error():
                                                                     profile_id=None, error=error))
         assert status == 503 and payload["error"]["type"] == expected
         assert payload["error"]["message"].startswith("[claude-unlimited]")
+
+
+def _cut_short(status, headers):
+    def chunks():
+        yield b'{"content": [{"ty'
+        raise http.client.IncompleteRead(b"", 500)
+
+    return UpstreamResponse(status=status, headers={"content-type": "application/json", **headers},
+                            body_chunks=chunks(), connection=FakeConnection())
+
+
+@pytest.mark.parametrize("status,headers,answered,error_type", [
+    (200, {}, 502, "api_error"),
+    (200, {"content-type": "Application/JSON"}, 502, "api_error"),
+    (529, {}, 529, "overloaded_error"),
+])
+def test_half_a_json_answer_is_not_sent_as_the_answer(running_proxy_server, status, headers, answered, error_type):
+    """Its 200 went out first, and the response has no length the client could
+    check, so half a document passed for the whole one."""
+    daemon._gateway._transport = lambda req: _cut_short(status, headers)
+    got, body = _post(running_proxy_server, b'{"stream": false}', placeholder_token.get_or_create())
+    assert got == answered
+    assert json.loads(body)["error"]["type"] == error_type
+
+
+def test_a_cut_error_body_after_the_keepalive_is_still_an_error_event(running_proxy_server, fast_keepalive):
+    released = threading.Event()
+    daemon._gateway._transport = _slow(_cut_short(529, {}), released)
+    threading.Timer(0.2, released.set).start()
+    with urllib.request.urlopen(_stream_request(running_proxy_server), timeout=5) as resp:
+        assert b"overloaded_error" in resp.read()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_crash_inside_the_proxy_is_a_500_not_a_dropped_connection(running_proxy_server, monkeypatch, stream):
+    reported = []
+    monkeypatch.setattr(daemon._DaemonHTTPServer, "handle_error",
+                        lambda self, request, address: reported.append(sys.exc_info()[1]))
+
+    def crash(req):
+        raise RuntimeError("a bug")
+
+    daemon._gateway._transport = crash
+    status, body = _post(running_proxy_server, json.dumps({"stream": stream}).encode(),
+                         placeholder_token.get_or_create())
+    assert status == 500
+    assert json.loads(body)["error"]["type"] == "api_error"
+    for _ in range(100):   # it is reported after the answer has gone out
+        if reported:
+            break
+        time.sleep(0.02)
+    assert [str(e) for e in reported] == ["a bug"]
