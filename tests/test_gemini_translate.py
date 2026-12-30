@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
-from claude_unlimited import codex_state, gemini_translate
+import pytest
+
+from claude_unlimited import codex_state, gemini_translate, usage_tracking
 from claude_unlimited.openai_models import OpenAIModelTarget
 from claude_unlimited.openai_translate import assemble_message_from_sse
 
@@ -268,13 +270,61 @@ def test_a_finish_reason_still_closes_the_stream_cleanly():
 
 
 def test_response_translator_maps_max_tokens_and_safety():
-    for reason, expected in (("MAX_TOKENS", "max_tokens"), ("SAFETY", "refusal"), ("RECITATION", "refusal")):
+    for reason, expected in (("MAX_TOKENS", "max_tokens"), ("CONTINUATION", "max_tokens"),
+                             ("SAFETY", "refusal"), ("RECITATION", "refusal")):
         tr = gemini_translate.GeminiResponseTranslator()
         chunks = list(tr.feed({
             "candidates": [{"content": {"role": "model", "parts": [{"text": "x"}]}, "finishReason": reason}],
         }))
         msg = assemble_message_from_sse(iter(chunks))
         assert msg["stop_reason"] == expected
+
+
+@pytest.mark.parametrize("parts", [[], [{"text": "I will write the file now."}]])
+@pytest.mark.parametrize("reason", ["MALFORMED_FUNCTION_CALL", "OTHER", "A_REASON_OF_TOMORROW"])
+def test_an_answer_gemini_broke_off_is_an_error_not_a_finished_reply(reason, parts):
+    # As a clean end_turn the client takes the task for done and stops.
+    tr = gemini_translate.GeminiResponseTranslator()
+    chunks = list(tr.feed({
+        "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": reason}],
+    }))
+    assert tr.finished is True
+    assert list(tr.finish()) == []          # one error, not two
+    names = [name for name, _ in _parse_sse(chunks)]
+    assert names[-1] == "error" and "message_stop" not in names
+    assert names.count("content_block_start") == names.count("content_block_stop")
+    whole = assemble_message_from_sse(iter(chunks))     # what a client without streaming gets
+    assert whole["type"] == "error" and reason in whole["error"]["message"]
+
+
+@pytest.mark.parametrize("parts", [[], [{"text": "I will write the file now."}]])
+def test_the_tokens_of_an_answer_gemini_broke_off_are_counted(parts):
+    tr = gemini_translate.GeminiResponseTranslator()
+    chunks = list(tr.feed({
+        "modelVersion": "gemini-4-neon",
+        "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "MALFORMED_FUNCTION_CALL"}],
+        "usageMetadata": {"promptTokenCount": 200, "candidatesTokenCount": 30, "thoughtsTokenCount": 40},
+    }))
+    events = _parse_sse(chunks)
+    assert events[-1][0] == "error" and "message_stop" not in [name for name, _ in events]
+    assert events[-2][0] == "message_delta" and events[-2][1]["delta"]["stop_reason"] is None
+    capture = usage_tracking.UsageCapture()
+    assert list(capture.wrap(iter(chunks), "text/event-stream")) == chunks
+    assert capture.model == "gemini-4-neon"
+    assert capture.usage == {"input_tokens": 200, "output_tokens": 70, "cache_read_input_tokens": 0,
+                             "cache_creation_input_tokens": 0, "reasoning_tokens": 40}
+
+
+def test_a_tool_call_that_arrived_whole_is_still_used_when_gemini_broke_off_after_it():
+    tr = gemini_translate.GeminiResponseTranslator()
+    chunks = list(tr.feed({
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "read_file", "args": {"path": "a.txt"}}}]},
+            "finishReason": "MALFORMED_FUNCTION_CALL"}],
+    }))
+    msg = assemble_message_from_sse(iter(chunks))
+    assert msg["stop_reason"] == "tool_use"
+    assert msg["content"][0]["input"] == {"path": "a.txt"}
 
 
 def test_a_schema_with_defs_and_refs_is_inlined_before_the_defs_are_dropped():
