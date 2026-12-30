@@ -244,3 +244,30 @@ def test_reinstall_with_different_port_updates_plist(isolated_paths, monkeypatch
 
     plist = plistlib.loads(launchd.PLIST_PATH.read_bytes())
     assert plist["ProgramArguments"][-2:] == ["--port", "5000"]
+
+
+@pytest.mark.parametrize("lacks, has, port", [
+    (["ExitTimeOut"], {}, 5000),   # what 1.8.2 wrote
+    (["ExitTimeOut", "EnvironmentVariables"],
+     {"ProgramArguments": ["/venv/bin/python", "-m", "claude_unlimited", "start", "--port", "5000"]}, 5000),   # 1.0.0
+    ([], {}, None),
+    # Changed by hand: values, an entry taken out, a command of one's own.
+    ([], {"ExitTimeOut": 90, "EnvironmentVariables": {"HTTPS_PROXY": "http://proxy.example"}}, None),
+    (["ProcessType"], {}, None),
+    (["ExitTimeOut"], {"ProgramArguments": ["/Users/me/start-daemon.sh", "--port", "5000"]}, None),
+])
+def test_only_a_plist_from_before_a_setting_is_out_of_date(isolated_paths, monkeypatch, lacks, has, port):
+    import plistlib
+
+    monkeypatch.setattr(launchd, "_run_launchctl", FakeLaunchctl())
+    assert launchd.outdated_port() is None   # none installed
+    launchd.install(port=5000)
+    plist = plistlib.loads(launchd.PLIST_PATH.read_bytes())
+    launchd.PLIST_PATH.write_bytes(plistlib.dumps({k: v for k, v in plist.items() if k not in lacks} | has))
+    assert launchd.outdated_port() == port
+
+
+def test_a_plist_that_cannot_be_read_is_not_out_of_date(isolated_paths):
+    launchd.LAUNCH_AGENTS_DIR.mkdir()
+    launchd.PLIST_PATH.write_bytes(b"<plist><dict>")
+    assert launchd.outdated_port() is None

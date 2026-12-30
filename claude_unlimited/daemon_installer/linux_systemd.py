@@ -13,10 +13,12 @@ and a crash-loop must not permanently disable the unit.
 
 from __future__ import annotations
 
+import re
 import shlex
 import signal
 import subprocess
 from pathlib import Path
+from typing import Optional
 
 from .. import self_launch
 from ..config import STOP_TIMEOUT_SECONDS
@@ -212,6 +214,20 @@ def uninstall() -> None:
 
 def is_installed() -> bool:
     return UNIT_PATH.exists()
+
+
+def outdated_port() -> Optional[int]:
+    """The port in a unit that `install` wrote before it set KillMode, or None.
+    An update leaves the file as it is. Any other difference from what
+    `install` writes can be the user's own change and is not reported."""
+    try:
+        unit = UNIT_PATH.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    command = re.search(r"^ExecStart=.* start --port (\d+)", unit, re.MULTILINE)
+    if command is None or re.search(r"^KillMode\s*=", unit, re.MULTILINE):
+        return None
+    return int(command[1])
 
 
 def status() -> dict:

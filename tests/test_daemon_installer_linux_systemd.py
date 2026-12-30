@@ -238,3 +238,51 @@ def test_the_uninstall_script_leaves_lingering_as_install_found_it(tmp_path, swi
         env={"HOME": str(tmp_path), "PATH": str(tmp_path / "none")},
         capture_output=True, text=True, check=True).stdout
     assert ("loginctl disable-linger someone" in out) is switched_on_by_install
+
+
+# As 1.8.2 wrote it.
+OLD_UNIT = """[Unit]
+Description=Claude Unlimited daemon
+After=default.target
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/venv/bin/python -P -m claude_unlimited start --port 5000
+Restart=on-failure
+RestartSec=2
+StandardOutput=append:/home/me/.claude-unlimited/logs/daemon.out.log
+StandardError=append:/home/me/.claude-unlimited/logs/daemon.err.log
+
+[Install]
+WantedBy=default.target
+"""
+
+
+@pytest.mark.parametrize("unit, port", [
+    (OLD_UNIT, 5000),
+    (OLD_UNIT.replace("Restart=", "# KillMode=mixed\nEnvironment=HTTPS_PROXY=http://proxy.example\nRestart="), 5000),
+    # Changed by hand: a value of one's own, or a command of one's own.
+    (OLD_UNIT.replace("Restart=", "KillMode = process\nRestart="), None),
+    (OLD_UNIT.replace("ExecStart=", "ExecStart=/home/me/start-daemon.sh\n#ExecStart="), None),
+])
+def test_only_a_unit_from_before_a_setting_is_out_of_date(unit, port):
+    assert backend.outdated_port() is None   # none installed
+    backend.UNIT_DIR.mkdir()
+    backend.UNIT_PATH.write_text(unit, encoding="utf-8")
+    assert backend.outdated_port() == port
+
+
+def test_a_unit_written_now_is_not_out_of_date_nor_with_a_line_taken_out():
+    with patch.object(backend, "_run_systemctl", return_value=_ok()):
+        backend.install(5000)
+    assert backend.outdated_port() is None
+    lines = [line for line in backend.UNIT_PATH.read_text().splitlines() if not line.startswith("Standard")]
+    backend.UNIT_PATH.write_text("\n".join(lines))
+    assert backend.outdated_port() is None
+
+
+def test_a_unit_that_cannot_be_read_is_not_out_of_date():
+    backend.UNIT_DIR.mkdir()
+    backend.UNIT_PATH.write_bytes(b"\xff" + OLD_UNIT.encode())
+    assert backend.outdated_port() is None

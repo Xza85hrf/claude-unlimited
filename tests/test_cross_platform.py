@@ -41,6 +41,21 @@ def test_secret_store_names_the_backend_it_loaded():
     assert secret_store.BACKEND_NAME == expected
 
 
+@pytest.mark.parametrize("system", ["Darwin", "Linux", "Windows", "Haiku"])
+def test_every_system_has_the_whole_daemon_installer_interface(monkeypatch, system):
+    import importlib.util
+    import platform
+
+    from claude_unlimited import daemon_installer
+
+    monkeypatch.setattr(platform, "system", lambda: system)
+    spec = importlib.util.spec_from_file_location(daemon_installer.__name__, daemon_installer.__file__,
+                                                  submodule_search_locations=daemon_installer.__path__)
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    assert [name for name in loaded.__all__ if not hasattr(loaded, name)] == []
+
+
 def test_notification_dispatch_fires_on_every_platform(monkeypatch):
     """The "test notification" button called only the macOS sender and then
     reported success — a silent no-op on Linux/Windows. `send()` must invoke

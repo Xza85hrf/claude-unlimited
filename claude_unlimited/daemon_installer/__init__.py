@@ -1,5 +1,5 @@
 """Daemon install/auto-start interface: install/uninstall/is_installed/status/
-start/stop. The single point that knows which OS backend to use — every
+start/stop/outdated_port. The single point that knows which OS backend to use — every
 other module imports THIS package, never a specific backend module. See
 docs/adr/0002-pluggable-secret-store-and-daemon-installer.md. Supporting a
 new OS means adding a backend module and one branch here, with no call site
@@ -13,13 +13,16 @@ import platform
 _SYSTEM = platform.system()
 
 if _SYSTEM == "Darwin":
-    from .macos_launchd import DaemonInstallerError, install, is_installed, start, status, stop, uninstall
+    from .macos_launchd import (
+        DaemonInstallerError, install, is_installed, outdated_port, start, status, stop, uninstall)
 elif _SYSTEM == "Linux":
     # UNVERIFIED — see linux_systemd.py's module docstring.
-    from .linux_systemd import DaemonInstallerError, install, is_installed, start, status, stop, uninstall
+    from .linux_systemd import (
+        DaemonInstallerError, install, is_installed, outdated_port, start, status, stop, uninstall)
 elif _SYSTEM == "Windows":
     # UNVERIFIED — see windows_taskscheduler.py's module docstring.
-    from .windows_taskscheduler import DaemonInstallerError, install, is_installed, start, status, stop, uninstall
+    from .windows_taskscheduler import (
+        DaemonInstallerError, install, is_installed, outdated_port, start, status, stop, uninstall)
 else:
     class DaemonInstallerError(RuntimeError):
         pass
@@ -40,4 +43,7 @@ else:
     def status() -> dict:
         return {"installed": False, "running": False, "pid": None}
 
-__all__ = ["install", "uninstall", "is_installed", "status", "start", "stop", "DaemonInstallerError"]
+    def outdated_port():
+        return None
+
+__all__ = ["install", "uninstall", "is_installed", "status", "start", "stop", "outdated_port", "DaemonInstallerError"]

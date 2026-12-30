@@ -225,6 +225,11 @@ def doctor(port: int = DEFAULT_PORT) -> int:
     if service_status["installed"]:
         print(f"Background service: installed — {'running' if service_status['running'] else 'NOT running'}"
               + (f" (pid {service_status['pid']})" if service_status["pid"] else ""))
+        outdated = daemon_installer.outdated_port()
+        if outdated is not None:   # it still runs, so the result stays READY
+            flag = "" if outdated == DEFAULT_PORT else f" --port {outdated}"
+            print(f"Service file: out of date, an update does not rewrite it — run `claude-unlimited install{flag}` "
+                  "(this restarts the daemon and undoes changes you made in the file)")
     else:
         print("Background service: not installed — run `claude-unlimited install` to start on login, "
               "or `claude-unlimited start` to run in the foreground")

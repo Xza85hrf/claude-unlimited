@@ -70,6 +70,20 @@ def test_doctor_reports_service_installed_and_running(env, monkeypatch, capsys):
     assert "Background service: installed — running (pid 42)" in out
 
 
+@pytest.mark.parametrize("port, command", [
+    (cli.DEFAULT_PORT, "`claude-unlimited install`"), (5000, "`claude-unlimited install --port 5000`")])
+def test_doctor_says_how_to_renew_a_service_file_from_an_earlier_version(env, monkeypatch, capsys, port, command):
+    monkeypatch.setattr(daemon_installer, "status", lambda: {"installed": True, "running": True, "pid": 42})
+    monkeypatch.setattr(daemon_installer, "outdated_port", lambda: port)
+    assert cli.doctor(env) == 0   # it still runs, and install.sh stops at anything else
+    out = capsys.readouterr().out
+    assert "Service file: out of date" in out and command in out
+
+    monkeypatch.setattr(daemon_installer, "outdated_port", lambda: None)
+    assert cli.doctor(env) == 0
+    assert "Service file" not in capsys.readouterr().out
+
+
 def test_doctor_names_the_secret_store_in_use(env, monkeypatch, capsys):
     cli.doctor()
     assert f"Secret store: OK — {secret_store.BACKEND_NAME} backend loaded" in capsys.readouterr().out
