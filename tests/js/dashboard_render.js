@@ -187,6 +187,7 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     await run(code);
     return JSON.parse(calls.find((c) => c.method === method)?.body || '{}').note_left_out;
   };
+  run(`openProfileDetailModal('c1')`);   // a step above has opened another one
   out.note_left_out = { codex: noteRow() };
   run(`_lastProfiles = ${JSON.stringify([grok, codex, local])}`);
   run(`openProfileDetailModal('a1')`);
@@ -418,13 +419,16 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   const { fetch } = sandbox;
   sandbox.fetch = async (url, opts) => (responses[url]?.json
     ? { ok: false, status: 502, json: responses[url].json } : fetch(url, opts));
+  const noUsage = { range: '1w', daily_totals: [], daily_totals_by_profile: [], profile_colors: {}, profile_names: {},
+    model_split: [], hourly_histogram: [], cost_by_profile: {} };
   run('for (const id in _listShows) delete _listShows[id]');   // steps above have read some of them
   out.lists = {};
   for (const [id, load, url, answer] of [
     ['profiles', 'loadProfiles()', '/api/profiles', { profiles: [codex] }],
     ['profilesTableBody', 'loadProfilesTable()', '/api/profiles', { profiles: [codex] }],
     ['activityPreview', 'loadActivityPreview()', '/api/activity?limit=8', { events: [event(1, 'Codex A opened')] }],
-    ['projectUsageList', 'loadProjectUsage()', '/api/usage/projects', { projects: [{ project_id: 'p', display_name: 'Codex A', percent: 100 }] }],
+    ['projectUsageList', 'loadUsageSummary()', '/api/usage/summary?range=1w',
+      { ...noUsage, project_split: [{ project_id: 'p', display_name: 'Codex A', tokens: 10, percent: 100 }] }],
     ['activityList', 'loadActivity()', '/api/activity?limit=200', { events: [event(1, 'Codex A opened')] }],
   ]) {
     const el = document.getElementById(id);
