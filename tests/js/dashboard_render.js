@@ -21,7 +21,7 @@ function makeEl(id) {
       contains: (c) => classes.has(c),
     },
     attrs: {}, setAttribute(k, v) { base.attrs[k] = String(v); },
-    addEventListener(type, handler) { this.handlers[type] = handler; },
+    addEventListener(type, handler) { base.handlers[type] = handler; },
     getAttribute() { return null; }, removeAttribute() {},
     querySelector: () => makeEl('q'), querySelectorAll: () => [], appendChild() {}, remove() {},
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
@@ -32,7 +32,7 @@ function makeEl(id) {
 }
 const document = {
   getElementById: (id) => (els[id] = els[id] || makeEl(id)),
-  querySelector: () => ({ content: 'csrf', getAttribute: () => '', addEventListener() {} }),
+  querySelector: () => ({ content: 'csrf', getAttribute: () => '', addEventListener() {}, remove() {} }),
   querySelectorAll: () => [],
   createElement: () => makeEl('created'),
   addEventListener() {}, documentElement: makeEl('html'), body: makeEl('body'),
@@ -232,6 +232,51 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     await run('submitConfirmModal()').catch(() => {});
   }
   sandbox.showToast = showToast;
+
+  // Every change made on a card, in the table or in the menu of a row: refused, then saved.
+  const key1 = { ...key, id: 'k1', name: 'Key', kind: 'api', token_threshold: 500 };
+  run(`_lastProfiles = ${JSON.stringify([grok, key1])}`);
+  const click = (list, selector, profile) => {
+    const row = { dataset: { id: profile.id }, querySelector: () => ({ textContent: profile.name }) };
+    const control = { classList: { contains: () => false }, closest: () => row };   // `off` is not set: a switch that is on
+    return els[list].handlers.click({ stopPropagation() {}, target: { closest: (s) => (s === selector ? control : null) } });
+  };
+  const inMenu = (profile, action) => {
+    const [pop, item, { createElement }] = [makeEl('menu'), makeEl('item'), document];
+    item.dataset.menuAction = action;
+    pop.querySelectorAll = () => [item];
+    document.createElement = () => pop;
+    run('openProfileKebabMenu')(makeEl('kebab'), profile.id);
+    document.createElement = createElement;
+    return item.handlers.click({ stopPropagation() {} });
+  };
+  const typed = (value, profile) => {
+    sandbox.window.prompt = () => value;
+    return click('profilesTableBody', '[data-action="threshold"]', profile);
+  };
+  const { setLiveHtml } = sandbox;
+  sandbox.setLiveHtml = () => {};
+  out.changes = {};
+  for (const [name, change] of Object.entries({
+    card_switch: () => click('profiles', '.toggle-enabled', grok),
+    table_switch: () => click('profilesTableBody', '.toggle-enabled', grok),
+    menu_switch: () => inMenu(grok, 'toggle'),
+    switch_threshold: () => typed('50', grok),
+    token_limit: () => typed('2000', key1), no_token_limit: () => typed('', key1),
+  })) {
+    out.changes[name] = {};
+    for (const [answer, given] of Object.entries({ refused: undefined, saved: {} })) {
+      Object.assign(responses, { '/api/profiles/g1': given, '/api/profiles/k1': given,
+        '/api/profiles': { profiles: [grok, key1] }, '/api/status': {} });
+      calls.length = 0;
+      const toasts = [];
+      sandbox.showToast = (...args) => toasts.push(args.slice(0, 3));
+      await change().catch(() => {});
+      out.changes[name][answer] = { toasts, sent: calls.filter((c) => c.method === 'PATCH').map((c) => JSON.parse(c.body)),
+        read_again: calls.some((c) => c.method === 'GET') };
+    }
+  }
+  Object.assign(sandbox, { setLiveHtml, showToast });
 
   // One table: the Codex list and the Grok list merge by claude_model.
   responses['/api/codex/model-map'] = {

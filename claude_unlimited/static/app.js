@@ -1813,6 +1813,18 @@ function renderProfileCard(p) {
   `;
 }
 
+// False when the change was refused or got no answer, after saying why. Nothing
+// is drawn before the answer, so the page still shows what the daemon has.
+async function changeProfile(id, change) {
+  try {
+    await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify(change) });
+    return true;
+  } catch (e) {
+    showToast('error', t('toast.profile_save_failed'), e.message);
+    return false;
+  }
+}
+
 // Delegated and wired once, not per render: setLiveHtml reuses card nodes
 // across updates, so a per-node listener would stack a duplicate on every
 // poll for any card that survives.
@@ -1828,7 +1840,7 @@ document.getElementById('profiles').addEventListener('click', async (e) => {
   if (!toggle) return;
   const id = toggle.closest('.p-card').dataset.id;
   const enabled = toggle.classList.contains('off');
-  await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+  if (!(await changeProfile(id, { enabled }))) return;
   await loadProfiles();
   await loadStatus();
   renderStatStrip((await api('/api/profiles')).profiles);
@@ -2024,7 +2036,7 @@ async function loadProfilesTable(opts = {}) {
       const row = toggle.closest('.row');
       const id = row.dataset.id;
       const enabled = toggle.classList.contains('off');
-      await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+      if (!(await changeProfile(id, { enabled }))) return;
       showToast('success', enabled ? t('toast.profile_enabled') : t('toast.profile_disabled'), row.querySelector('.p-name').textContent);
       await loadProfilesTable();
       return;
@@ -2039,11 +2051,11 @@ async function loadProfilesTable(opts = {}) {
         if (next === null) return;
         const trimmed = next.trim();
         if (trimmed === '') {
-          await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ token_threshold: null }) });
+          if (!(await changeProfile(id, { token_threshold: null }))) return;
         } else {
           const num = Number(trimmed);
           if (!Number.isFinite(num) || num < 0) return;
-          await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ token_threshold: Math.round(num) }) });
+          if (!(await changeProfile(id, { token_threshold: Math.round(num) }))) return;
         }
         await loadProfilesTable();
         await loadProfiles();
@@ -2053,7 +2065,7 @@ async function loadProfilesTable(opts = {}) {
       if (next === null) return;
       const num = Number(next);
       if (!Number.isFinite(num) || num < 1 || num > 100) return;
-      await api(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify({ switch_threshold: num }) });
+      if (!(await changeProfile(id, { switch_threshold: num }))) return;
       await loadProfilesTable();
       await loadProfiles();
       return;
@@ -2183,7 +2195,7 @@ function openProfileKebabMenu(anchorBtn, profileId) {
       if (action === 'edit') openProfileDetailModal(profileId);
       if (action === 'activity') switchView('activity');
       if (action === 'toggle') {
-        await api(`/api/profiles/${profileId}`, { method: 'PATCH', body: JSON.stringify({ enabled: !profile.enabled }) });
+        if (!(await changeProfile(profileId, { enabled: !profile.enabled }))) return;
         showToast('success', profile.enabled ? t('toast.profile_disabled') : t('toast.profile_enabled'), profile.name);
         await loadProfilesTable();
         await loadProfiles();
