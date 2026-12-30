@@ -150,6 +150,10 @@ def test_a_confirmed_action_that_fails_says_so(rendered):
         assert toasts == [["error", "Couldn't complete that action", "offline"]]
 
 
+def test_the_project_card_is_drawn_from_the_usage_summary(rendered):
+    assert rendered["project_card"] == "a-app 99.1%"
+
+
 @pytest.mark.parametrize("page", ["stats", "summary"])
 def test_usage_figures_belong_to_the_chosen_period(rendered, page):
     seen = rendered["periods"][page]

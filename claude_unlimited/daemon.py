@@ -1337,6 +1337,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 # Profile so the chart never shows a bare internal id.
                 for bucket in by_profile_totals:
                     bucket["profiles"] = {pid: tok for pid, tok in bucket["profiles"].items() if pid in profiles_by_id}
+                project_split = usage_history.project_split(ranged_events)
+                for row in project_split:
+                    row["display_name"] = project_attribution.display_name(row["project_id"])
                 return {
                     "range": range_key,
                     "granularity": granularity,
@@ -1346,6 +1349,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     "profile_colors": {pid: p.tag_color for pid, p in profiles_by_id.items() if p.tag_color},
                     "profile_names": {pid: p.name for pid, p in profiles_by_id.items()},
                     "model_split": usage_history.model_split(ranged_events),
+                    "project_split": project_split,
                     "hourly_histogram": usage_history.hourly_histogram(ranged_events),
                     "cost_by_profile": usage_history.cost_by_profile(ranged_events),
                     "total_events": usage_history.event_count(),

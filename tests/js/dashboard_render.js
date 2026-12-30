@@ -345,6 +345,14 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     await show('1m');
     got.switch_failed = seen();
   }
+  // The project card is drawn from the Usage summary, so it follows the chosen period.
+  responses['/api/usage/summary?range=1w'] = {
+    range: '1w', daily_totals: [], daily_totals_by_profile: [], profile_colors: {}, profile_names: {}, model_split: [],
+    hourly_histogram: [], cost_by_profile: {},
+    project_split: [{ project_id: '-a-app', display_name: 'a-app', tokens: 1982, percent: 99.1 }],
+  };
+  await run(`loadUsageSummary()`);
+  out.project_card = text(run(`_lastLiveHtml.projectUsageList`));
 
   console.log(JSON.stringify(out, null, 2));
 })().catch((e) => { console.error(e); process.exit(1); });
