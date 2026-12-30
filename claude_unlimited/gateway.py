@@ -2026,7 +2026,10 @@ class Gateway:
                 if forced_profile_id is None:
                     observation, moves_on = self._after_refusal(
                         profile, observation, resp.status, attempted, fit, turn=is_turn)
-                self._observe(profile.id, observation)
+                # A token count or a model list that was served says nothing
+                # about turns: it must not end the backoff of failing ones.
+                if is_turn or not isinstance(observation, Unknown):
+                    self._observe(profile.id, observation)
                 if isinstance(observation, ProviderUnavailable):
                     self._unavailable_cause[profile.id] = "overloaded" if resp.status in (503, 529) else "error"
             if kept_in_overload:

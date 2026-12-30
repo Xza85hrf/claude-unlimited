@@ -5,6 +5,7 @@ from claude_unlimited.observation import (
     ProviderUnavailable,
     QuotaExhausted,
     ShortRateLimit,
+    Unknown,
     UsageSnapshot,
 )
 from claude_unlimited.router import (
@@ -171,6 +172,18 @@ def test_repeated_failures_with_no_retry_after_escalate_the_cooldown():
 
     pool = observe(pool, "a", ShortRateLimit(retry_after_seconds=None), NOW)
     assert pool.profiles[0].cooldown_until == NOW + timedelta(seconds=30)  # back to the start, not still escalated
+
+
+def test_an_answer_without_usage_figures_starts_the_backoff_over():
+    # An API key never reports usage, so each isolated failure used to count
+    # on from the last one, however many requests were served in between.
+    failure = ProviderUnavailable(retry_after_seconds=None)
+    pool = observe(PoolSnapshot(profiles=[rt("a", kind="api")], current_profile_id="a"), "a", failure, NOW)
+    refused = observe(observe(pool, "a", Unknown(status_code=400), NOW), "a", failure, NOW)
+    assert refused.profiles[0].cooldown_until == NOW + timedelta(seconds=60)
+    served = observe(pool, "a", Unknown(status_code=200), NOW)
+    assert served.profiles[0].cooldown_until == NOW + timedelta(seconds=30)   # a running cooldown is left alone
+    assert observe(served, "a", failure, NOW).profiles[0].cooldown_until == NOW + timedelta(seconds=30)
 
 
 def test_no_retry_after_streak_eventually_hits_the_same_defensive_ceiling():
