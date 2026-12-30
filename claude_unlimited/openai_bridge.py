@@ -166,8 +166,11 @@ _MODEL_SUBSTITUTION_LOCK = threading.Lock()
 # Matched against the error body, not the status code: the backend answers 400
 # for a rejected model and 400 for a malformed request alike, and retrying the
 # latter on another model would just burn a second request to fail identically.
+# "model" and the reason have to be in one sentence, so a full stop ends the
+# search. The dot in a version (grok-4.5, qwen2.5) is none, one in a lone
+# number (64.0) still is.
 _MODEL_REJECTION_PATTERN = re.compile(
-    r"model[^.]{0,80}?(not supported|not found|does not exist|no longer|"
+    r"model(?:[^.]|[a-z]-?\d+\.(?=\d)){0,80}?(not supported|not found|does not exist|no longer|"
     r"deprecat|retired|unavailable|invalid)"
     r"|(unsupported|unknown|invalid|deprecated)[^.]{0,40}?model"
     r"|model_not_found",
