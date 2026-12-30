@@ -884,8 +884,21 @@ rotates only when the account hits its threshold, runs out, or becomes unavailab
 same rules as a Claude Code session. Give each worker, conversation or job its own id and
 they spread across your pool instead of piling onto one account.
 
-**Take over** — from the dashboard or the HUD — still wins over all of it, and holds every
-request on the account you picked until you release it.
+**Take over** — from the dashboard or the HUD — sends everything that follows normal rotation
+to the account you picked: requests without an id, and Claude Code sessions with their
+subagents. It leaves alone what is placed in another way:
+
+- requests with an id, and sessions spread with `--distribute` or the setting — a running
+  conversation keeps its account and its warm prompt cache, a new one is placed as usual
+- subagents, while a profile is marked **Forced in subagents**
+- sessions started with `--profile` or with a profile you picked when `cu code` asked, and the
+  `codex` and `grok` CLIs
+
+It ends when you take over another account, or when a request it would hold finds the account
+past its switch threshold, at a usage limit or unavailable (turned off, cooling down, needs
+re-auth). Normal rotation goes on from there. Take over does not lift the threshold: on an
+account that is already past it, it ends after that account's next answer at the latest. Raise
+the threshold first to stay there.
 
 **Knowing when the pool is free.** To hold a batch job back until nobody is working, read
 `GET /api/status`:

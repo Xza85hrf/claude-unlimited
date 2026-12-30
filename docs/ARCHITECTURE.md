@@ -204,9 +204,11 @@ Precedence for one request, first match wins:
    remembered as this branch's pin. A Claude Profile whose week is at 100% and has not reset
    is passed over while another eligible Profile can take the branch; it stays `ELIGIBLE`
    (extra usage can still serve it), so steps 2 and 5 are unaffected. Only in distribute mode,
-   or for a subagent when a forced Profile exists but is not currently eligible.
-   (`branch_assigned`)
-5. **Normal rotation** — `router.choose()`, sticky-until-threshold.
+   for a request with an `x-claude-unlimited-session` header, or for a subagent when a forced
+   Profile exists but is not currently eligible. (`branch_assigned`)
+5. **Normal rotation** — the Profile of a standing Take over (`manual_override`), which holds
+   until another one or until a request that gets here finds that Profile not `ELIGIBLE`;
+   otherwise `router.choose()`, sticky-until-threshold.
 
 Orthogonal to that order: **"leave this profile when its Fable limit is spent"**
 (`Profile.leave_on_fable_limit`, off by default; `Settings.fable_limit_all_profiles` turns
