@@ -21,6 +21,7 @@ Security posture:
 
 from __future__ import annotations
 
+import errno
 import http.client
 import ipaddress
 import json
@@ -737,6 +738,11 @@ def _note_refused_client(why: str) -> None:
                     meta=f"{why}; {count} refused since the last such entry")
 
 
+# What a save fails with when the disk is full, over quota, mounted read-only or
+# not ours to write. None of them is how a connection fails.
+_NOT_WRITABLE = (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES)
+
+
 class _DashboardHandler(BaseHTTPRequestHandler):
     server_version = "ClaudeUnlimited/0.1"
     _user_checked = False
@@ -796,6 +802,17 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             pass
         _note_refused_client(why)
         return True
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except OSError as exc:
+            # A change the disk refused, on whichever route: they all save first
+            # and answer after, so nothing has been sent yet.
+            if (exc.errno not in _NOT_WRITABLE or self.command not in ("POST", "PATCH", "DELETE")
+                    or not self.path.startswith("/api/")):
+                raise
+            self._send_json(500, {"error": "not_saved", "message": f"Not saved, or only in part: {exc}"})
 
     def parse_request(self) -> bool:
         # Again here for a connection opened before the setting was turned on.
