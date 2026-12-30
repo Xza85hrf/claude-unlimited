@@ -457,6 +457,10 @@ endpoint refuses the forced one. A refusal is remembered for that profile, so la
 go straight to the model that works. A "prompt is too long" error is never mistaken for a
 refused model.
 
+When the server answers that its model cannot read images, the request is sent once more with a
+short note in place of each image. The image stays in the conversation, so it is there again when
+another account with a model that reads images takes over.
+
 For a model server you run yourself, four more optional fields in the profile's edit dialog
 describe its limits:
 

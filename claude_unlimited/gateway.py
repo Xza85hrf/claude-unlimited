@@ -36,7 +36,7 @@ from . import credential_text
 from . import profiles as profile_repo
 from .config import Pool, Profile, load_pool
 from .observation import AuthInvalid, BudgetUnavailable, ModelWindow, ProviderUnavailable, QuotaExhausted, ShortRateLimit, Unknown, UsageSnapshot, classify
-from .proxy import (REQUEST_TOO_LARGE_STATUS, RequestTooLarge, build_upstream_request, check_request_size,
+from .proxy import (REQUEST_TOO_LARGE_STATUS, RequestTooLarge, UpstreamRequest, build_upstream_request, check_request_size,
                     filter_response_headers, goes_past_anthropic, max_request_bytes, request_model, rewrite_model, retry_without_rejected_thinking)
 from .router import (
     PoolSnapshot,
@@ -172,6 +172,9 @@ _CONTEXT_OVERFLOW_MARKERS = (b"too long", b"context window", b"context length",
 _MODEL_REFUSAL_MARKERS = (b"not found", b"unknown model", b"invalid model", b"does not exist",
                           b"not supported", b"no such model", b"unsupported model",
                           b"not available", b"model_not_found")
+# Wording that marks a 400 as "this model cannot read images". Only what a
+# real server answered (Ollama 0.40.21: a model in its cloud, a local model).
+_NO_IMAGES_MARKERS = (b"cannot read images", b"does not support multimodal requests")
 
 
 def _peek_error_body(resp: "UpstreamResponse") -> tuple[bytes, "UpstreamResponse"]:
@@ -1020,6 +1023,8 @@ class Gateway:
         # (see _note_overload). One for the whole pool, not per Profile: every
         # Claude subscription reaches the same API.
         self._overload_noted_at: Optional[float] = None
+        # Profile id -> the same for images left out (see _note_images_left_out).
+        self._images_noted_at: dict[str, float] = {}
         # Profiles that took a 429 their ACCOUNT-level windows cannot explain,
         # so a per-model limit is the likely cause and the usage endpoint is
         # worth re-reading now instead of at the next 5-10 minute tick.
@@ -1750,6 +1755,7 @@ class Gateway:
                     # keep-alive connection or a one-off DNS/TLS hiccup.
                     time.sleep(NETWORK_RETRY_DELAY_SECONDS)
                     resp = self._transport(upstream_req)
+                resp = self._again_without_images(profile, upstream_req, resp)
             except (OSError, http.client.HTTPException):
                 # http.client.HTTPException is NOT an OSError, so catching
                 # only OSError missed a whole real class of transport failure:
@@ -3385,13 +3391,53 @@ class Gateway:
         except ValueError:
             return None
         try:
-            retry_resp = self._transport(retry_req)
+            retry_resp = self._again_without_images(profile, retry_req, self._transport(retry_req))
         except (OSError, http.client.HTTPException):
             return None
         retry_observation = classify(retry_resp.status, filter_response_headers(retry_resp.headers), now)
         activity.record("config", f"{profile.name} — retried with its default model",
                          meta=f"{requested_model} unavailable, used {profile.default_model} instead")
         return retry_resp, retry_observation
+
+    def _again_without_images(self, profile: Profile, req: UpstreamRequest, resp: UpstreamResponse) -> UpstreamResponse:
+        """`resp` as it is, unless the server says that its model cannot read
+        images: then its answer to the same request with a note in place of
+        each one. Some clients keep the image in their history, so without
+        this every later turn gets that 400 too. If the second request cannot
+        be sent, the first answer stands. Raises like the send itself when
+        the connection drops while the error is read."""
+        if resp.status != 400 or not goes_past_anthropic(profile):
+            return resp
+        body = media_budget.without_images(req.body)
+        if body is None:
+            return resp
+        try:
+            error_body, resp = _peek_error_body(resp)
+        except (OSError, http.client.HTTPException):
+            resp.connection.close()
+            raise
+        if not any(marker in error_body for marker in _NO_IMAGES_MARKERS):
+            return resp
+        try:
+            answer = self._transport(replace(req, body=body,
+                                             headers={**req.headers, "Content-Length": str(len(body))}))
+        except (OSError, http.client.HTTPException):
+            return resp
+        resp.connection.close()
+        self._note_images_left_out(profile, request_model(body))
+        return answer
+
+    def _note_images_left_out(self, profile: Profile, model: Optional[str]) -> None:
+        """One Activity line per interval: every turn that carries the image
+        comes here. Call WITHOUT self._lock held."""
+        with self._lock:
+            tick = _pin_clock()
+            last = self._images_noted_at.get(profile.id)
+            if last is not None and tick - last < self._IMAGES_NOTE_INTERVAL_SECONDS:
+                return
+            self._images_noted_at[profile.id] = tick
+        activity.record("session", f"{profile.name} — images left out",
+                         meta=f"{model or 'its model'} cannot read images and got a note in place of each")
 
     def _announce_rotation(self, pool: Pool, previous_profile_id: str, profile: Profile, reason: str) -> None:
         """The Activity line and notification for a pointer move. Named by
@@ -4412,6 +4458,7 @@ class Gateway:
 
     # Say that Anthropic is overloaded at most this often.
     _OVERLOAD_NOTE_INTERVAL_SECONDS = 600.0
+    _IMAGES_NOTE_INTERVAL_SECONDS = 600.0
 
     def _note_overload(self, profile: Profile, status: int) -> None:
         """The Activity line for an overload that changed no Profile's state,
