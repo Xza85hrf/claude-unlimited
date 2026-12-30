@@ -928,12 +928,11 @@ class Gateway:
 
     _USED_NOW_GRACE_SECONDS = 900.0  # 15 minutes — see the class docstring
     # Upper bound on how long a single in-flight request can keep a Profile
-    # "Used now". A real streaming request finishes in seconds to a couple of
-    # minutes, and one that is not streamed may take ten (see upstream.py);
-    # anything still marked in-flight past this is a leaked/hung slot
-    # (a client that walked away, an upstream that never closed), so stop
-    # counting it rather than pinning the indicator — and the idle check — on
-    # forever. Generous enough never to drop a genuinely-live request.
+    # "Used now" without progress (sent, first answer, a chunk). An answer
+    # that is not streamed may take ten minutes (see upstream.py). Past this it
+    # is a leaked/hung slot (a client that walked away, an upstream that never
+    # closed), so stop counting it rather than pinning the indicator — and the
+    # idle check — on forever.
     _IN_FLIGHT_MAX_SECONDS = 660.0  # 11 minutes
     _REFRESH_CHECK_COOLDOWN_SECONDS = 60.0
     # Recovery attempts on a Profile that is ALREADY needs-re-auth get their
@@ -983,8 +982,9 @@ class Gateway:
         # Profile id -> why it was last made unavailable: "overloaded" (an
         # upstream 503/529) or "network". Decides the no-eligible error type.
         self._unavailable_cause: dict[str, str] = {}
-        # Profile ids with a request genuinely in flight right now — a
-        # request is only ever added here once it's actually being served
+        # Requests genuinely in flight right now: token -> (profile id,
+        # [monotonic time of its last progress, ...]). A request is only
+        # ever added here once it's actually being served
         # (transport call started) and removed once that Profile's response
         # is fully drained or the client disconnects (see
         # _wrap_with_in_flight_clear). Backs the Dashboard's "Used now"
@@ -992,21 +992,21 @@ class Gateway:
         # pointer), more than one Profile can legitimately be in here at
         # once — e.g. two concurrent `claude-unlimited code --profile`
         # terminals pinned to different Profiles.
-        self._in_flight: set[str] = set()
+        self._in_flight: dict[int, tuple[str, list]] = {}
         # health_url reads (record_health): failed reads in a row per Profile,
         # and the cooldown deadline they set, for each one they took out.
         self._health_failures: dict[str, int] = {}
         self._health_cooled: dict[str, datetime] = {}
         # Requests holding one of a Profile's max_concurrency slots:
         # profile id -> {token: [monotonic time of its last progress,
-        # is_subagent]}. Unlike _in_flight this counts every request, because
-        # the limit is a count. Waiters sleep on _slot_freed, which shares _lock.
+        # is_subagent]}. The token is the one the request has in _in_flight.
+        # Waiters sleep on _slot_freed, which shares _lock.
         self._slots: dict[str, dict[int, list]] = {}
         self._next_slot = 0
         self._slot_freed = threading.Condition(self._lock)
         # (profile id, token) of responses garbage-collected without being
-        # closed, given back by the next _acquire_slot pass: a finaliser can
-        # run on a thread that already holds _lock, so it must not take it.
+        # closed, given back by _settle_dropped_slots: a finaliser can run on a
+        # thread that already holds _lock, so it must not take it.
         self._dropped_slots: deque = deque()
         # Per-branch account pins: {(lineage_session_id, agent_id): BranchPin}.
         # A "branch" is one conversation thread — a session's main agent, or
@@ -1035,21 +1035,14 @@ class Gateway:
         # (real traffic or usage_probe) — so a background check can skip an
         # account real traffic already refreshed.
         self._usage_observed_at: dict[str, float] = {}
-        # Monotonic time each Profile's current in-flight streak began, plus
-        # its max_silence_seconds: it may be quiet for that much longer. A
-        # request that never drains — a client that abandons the stream, or an
-        # upstream connection that hangs open — would otherwise leave its
-        # Profile in _in_flight forever, pinning "Used now" and wedging the
-        # idle check (both symptoms actually observed: a Profile stuck "Used
-        # now" 20+ minutes after its last request, long past the grace window).
-        # in_flight_ids() ignores an entry older than _IN_FLIGHT_MAX_SECONDS so
-        # such a slot self-heals; no legitimate single request runs that long.
+        # Profile id -> its max_silence_seconds when it was last used: how much
+        # longer than _IN_FLIGHT_MAX_SECONDS one of its requests may be quiet.
+        self._silence_allowed: dict[str, int] = {}
         # "Take over" — held until another Take Over or until the Profile
         # stops being ELIGIBLE (see _manual_choice).
         self._manual_profile_id: Optional[str] = None
         # One credential-check worker at a time (see _schedule_credential_checks).
         self._credential_check_running = False
-        self._in_flight_since: dict[str, float] = {}
         # Profiles whose spent Fable week has already been noted in Activity
         # for a pin that is being honoured anyway (--profile, Take over,
         # forced-in-subagents) or for a pool with nowhere else to go. A pinned
@@ -1774,6 +1767,9 @@ class Gateway:
                 attempt.profile_id, attempt.slot, attempt.connection = profile.id, slot, None
 
             if responses_backend.for_profile(profile) is not None:
+                if path == "/v1/messages":   # anything else is answered here
+                    slot = self._mark_profile_in_use(profile.id, slot)
+                    attempt.profile_id, attempt.slot, attempt.connection = profile.id, slot, None
                 result = self._handle_codex(profile, credential, method, path, headers, eco_body, now,
                                              forced_profile_id, previous_profile_id, pool, attempted, fit,
                                              branch_routed=branch_routed, eco_stats=eco_stats,
@@ -1825,10 +1821,9 @@ class Gateway:
             # indicator, which can legitimately be true for MORE than one
             # Profile at once (concurrent `claude-unlimited code --profile`
             # sessions each pinned to a different one).
+            self._silence_allowed[profile.id] = profile.max_silence_seconds or 0
+            slot = self._mark_profile_in_use(profile.id, slot)
             attempt.profile_id, attempt.slot, attempt.connection = profile.id, slot, None
-            with self._lock:
-                self._in_flight.add(profile.id)
-                self._in_flight_since.setdefault(profile.id, time.monotonic() + (profile.max_silence_seconds or 0))
 
             try:
                 try:
@@ -1884,7 +1879,7 @@ class Gateway:
 
             attempt.connection = resp.connection
             observation = classify(resp.status, filter_response_headers(resp.headers), now)
-            self._touch_slot(profile.id, slot)
+            self._touch_slot(slot)
 
             signature_target = urlparse(upstream_req.url) if resp.status == 400 else None
             if (resp.status == 400 and not thinking_repair_attempted
@@ -2323,7 +2318,7 @@ class Gateway:
         contract: returns a GatewayResult to end the request (success or a
         pinned-Profile failure), or None to mean "this attempt failed in a
         way that should rotate to the next eligible Profile" — the caller
-        does the actual `continue`.
+        does the actual `continue`, and gives `slot` back in every case.
 
         Only /v1/messages is bridged for real; every other path a real
         Claude Code session hits (count_tokens, models list, ...) has no
@@ -2331,10 +2326,6 @@ class Gateway:
         lightweight local answer instead of being mistranslated."""
         if path != "/v1/messages":
             return self._codex_non_messages_response(profile, path, body)
-
-        with self._lock:
-            self._in_flight.add(profile.id)
-            self._in_flight_since.setdefault(profile.id, time.monotonic())
 
         backend = responses_backend.for_profile(profile)
         provider = backend.provider
@@ -2347,10 +2338,9 @@ class Gateway:
                                             agent_id=(branch[1] if branch and branch[1] != project_attribution.MAIN_BRANCH
                                                       else None),
                                             parent_agent_id=project_attribution.parent_agent_id_from_headers(headers),
-                                            on_progress=lambda: self._touch_slot(profile.id, slot)))
+                                            on_progress=lambda: self._touch_slot(slot)))
         except openai_bridge.OpenAIBridgeError as exc:
             with self._lock:  # same atomicity reasoning as the Anthropic path
-                self._mark_profile_idle(profile.id)
                 self._observe_network_failure(profile.id)
             if forced_profile_id is not None:
                 activity.record("error", f"{profile.name} — could not reach {provider}",
@@ -2363,19 +2353,10 @@ class Gateway:
         except openai_bridge.InvalidRequestError as exc:
             # The same bytes would fail on every account, so nothing is
             # observed and no other Profile is tried.
-            with self._lock:
-                self._mark_profile_idle(profile.id)
             activity.record("error", "Request refused: its body is not a JSON object",
                             meta=f"no account cooled down, client={_client_label(headers)}")
             return GatewayResult(status=400, headers={}, body_chunks=None, profile_id=None,
                                   error="invalid_request", error_detail=f"[claude-unlimited] {exc}")
-        except BaseException:
-            # Same reasoning as the Anthropic path: an unexpected failure must
-            # still surface, but not while leaking this Profile's in-flight
-            # slot, which nothing else clears.
-            with self._lock:
-                self._mark_profile_idle(profile.id)
-            raise
 
         codex_headers = _filter_openai_headers(result.headers)
         known_rt = self._runtime.get(profile.id)
@@ -2425,8 +2406,6 @@ class Gateway:
             activity.record("error", f"{profile.name} — provider requires funding (HTTP 402)",
                             meta="billing cooldown for one hour")
             if forced_profile_id is None:
-                with self._lock:
-                    self._mark_profile_idle(profile.id)
                 return None
 
         if isinstance(observation, QuotaExhausted):
@@ -2434,8 +2413,6 @@ class Gateway:
                 activity.record("rotation", f"{profile.name} hit its quota",
                                  meta="pinned profile — returning the real response, not rotating")
             else:
-                with self._lock:
-                    self._mark_profile_idle(profile.id)
                 activity.record("rotation", f"{profile.name} hit its quota", meta="rotating to next eligible profile")
                 return None
 
@@ -2494,7 +2471,6 @@ class Gateway:
                                                      decision_reason=reason,
                                                      is_subagent=project_attribution.is_subagent(headers),
                                                      session_id=session_id)
-        body_chunks = self._wrap_with_in_flight_clear(body_chunks, profile.id)
 
         # The upstream Responses call is always streamed, but the client
         # decides how it wants the answer back. A client that asked for
@@ -2664,9 +2640,7 @@ class Gateway:
 
             moved = previous_for_thread is not None and previous_for_thread != profile.id
             payload, dropped = (codex_cli.strip_account_bound(parsed) if moved else (body, 0))
-            with self._lock:
-                self._in_flight.add(profile.id)
-                self._in_flight_since.setdefault(profile.id, time.monotonic())
+            slot = self._mark_profile_in_use(profile.id)
             conn = None
             raw = b""
             try:
@@ -2679,7 +2653,7 @@ class Gateway:
                     text = resp.read().decode("utf-8", errors="replace")
                     conn.close()
                     if not codex_cli.looks_like_refused_ciphertext(status, text):
-                        return self._codex_cli_finish_error(profile, status, resp_headers, text.encode("utf-8"))
+                        return self._codex_cli_finish_error(profile, status, resp_headers, text.encode("utf-8"), slot)
                     payload, dropped = codex_cli.strip_account_bound(parsed)
                     moved = True
                     status, resp_headers, resp, conn = codex_cli.send(
@@ -2693,7 +2667,7 @@ class Gateway:
                 if conn is not None:
                     conn.close()
                 with self._lock:
-                    self._mark_profile_idle(profile.id)
+                    self._mark_profile_idle(profile.id, slot)
                     self._observe_network_failure(profile.id)
                 activity.record("error", f"codex CLI: {profile.name} — could not reach OpenAI", meta=str(exc)[:200])
                 if forced_profile_id is not None:
@@ -2728,11 +2702,11 @@ class Gateway:
             if status >= 400:
                 if forced_profile_id is None and (status in (401, 402, 403, 429) or status >= 500):
                     with self._lock:
-                        self._mark_profile_idle(profile.id)
+                        self._mark_profile_idle(profile.id, slot)
                     activity.record("rotation", f"codex CLI: {profile.name} answered {status}",
                                      meta="moving the request to the next ChatGPT account")
                     continue
-                return self._codex_cli_finish_error(profile, status, resp_headers, raw)
+                return self._codex_cli_finish_error(profile, status, resp_headers, raw, slot)
 
             # Served. Pin the conversation, move this path's pointer, and say so
             # when either one changed account.
@@ -2773,7 +2747,7 @@ class Gateway:
                         except Exception:
                             pass  # best-effort, never affects the response
 
-            chunks = self._wrap_with_in_flight_clear(recorded(codex_cli.relay(resp, conn)), profile.id)
+            chunks = self._wrap_with_in_flight_clear(recorded(codex_cli.relay(resp, conn)), profile.id, slot)
             return GatewayResult(status=status, headers=codex_cli.client_response_headers(resp_headers),
                                   body_chunks=chunks, profile_id=profile.id)
 
@@ -2819,11 +2793,11 @@ class Gateway:
         return GatewayResult(status=status, headers=out, body_chunks=iter([raw]), profile_id=profile.id)
 
     def _codex_cli_finish_error(self, profile: Profile, status: int, resp_headers: dict,
-                                raw: bytes) -> "GatewayResult":
+                                raw: bytes, slot: Optional[int] = None) -> "GatewayResult":
         """An upstream error that is the request's own (a 400 for a bad body,
         say): returned to codex exactly as the backend sent it."""
         with self._lock:
-            self._mark_profile_idle(profile.id)
+            self._mark_profile_idle(profile.id, slot)
         activity.record("error", f"codex CLI: {profile.name} answered {status}",
                          meta=raw.decode("utf-8", errors="replace")[:200])
         headers = codex_cli.client_response_headers(resp_headers)
@@ -2981,9 +2955,7 @@ class Gateway:
 
             moved = previous_for_thread is not None and previous_for_thread != profile.id
             payload, dropped = (grok_cli.strip_account_bound(parsed) if moved else (body, 0))
-            with self._lock:
-                self._in_flight.add(profile.id)
-                self._in_flight_since.setdefault(profile.id, time.monotonic())
+            slot = self._mark_profile_in_use(profile.id)
             conn = None
             raw = b""
             try:
@@ -2997,7 +2969,7 @@ class Gateway:
                     text = resp.read().decode("utf-8", errors="replace")
                     conn.close()
                     if not grok_cli.looks_like_refused_ciphertext(status, text):
-                        return self._grok_cli_finish_error(profile, status, resp_headers, text.encode("utf-8"))
+                        return self._grok_cli_finish_error(profile, status, resp_headers, text.encode("utf-8"), slot)
                     payload, dropped = grok_cli.strip_account_bound(parsed)
                     moved = True
                     status, resp_headers, resp, conn = grok_cli.send(
@@ -3010,7 +2982,7 @@ class Gateway:
                 if conn is not None:
                     conn.close()
                 with self._lock:
-                    self._mark_profile_idle(profile.id)
+                    self._mark_profile_idle(profile.id, slot)
                     self._observe(profile.id, ProviderUnavailable(retry_after_seconds=None))
                 activity.record("error", f"grok CLI: {profile.name} — could not reach xAI", meta=str(exc)[:200])
                 if forced_profile_id is not None:
@@ -3048,13 +3020,13 @@ class Gateway:
                 if forced_profile_id is None and (
                         status in (401, 402, 429) or quota_403 or status >= 500):
                     with self._lock:
-                        self._mark_profile_idle(profile.id)
+                        self._mark_profile_idle(profile.id, slot)
                     activity.record("rotation", f"grok CLI: {profile.name} answered {status}",
                                      meta="moving the request to the next Grok account")
                     if status >= 500 or quota_403:   # 401/402/429 keep the 400 or usage-limit answer
                         last_error = (profile, status, resp_headers, raw)
                     continue
-                return self._grok_cli_finish_error(profile, status, resp_headers, raw)
+                return self._grok_cli_finish_error(profile, status, resp_headers, raw, slot)
 
             with self._lock:
                 previous_current = self._grok_cli_current_id
@@ -3091,7 +3063,7 @@ class Gateway:
                         except Exception:
                             pass  # best-effort, never affects the response
 
-            chunks = self._wrap_with_in_flight_clear(recorded(grok_cli.relay(resp, conn)), profile.id)
+            chunks = self._wrap_with_in_flight_clear(recorded(grok_cli.relay(resp, conn)), profile.id, slot)
             return GatewayResult(status=status, headers=grok_cli.client_response_headers(resp_headers),
                                   body_chunks=chunks, profile_id=profile.id)
 
@@ -3130,11 +3102,11 @@ class Gateway:
                               body_chunks=grok_cli.relay(resp, conn), profile_id=profile.id)
 
     def _grok_cli_finish_error(self, profile: Profile, status: int, resp_headers: dict,
-                               raw: bytes) -> "GatewayResult":
+                               raw: bytes, slot: Optional[int] = None) -> "GatewayResult":
         """An upstream error that is the request's own: returned to grok
         exactly as the backend sent it."""
         with self._lock:
-            self._mark_profile_idle(profile.id)
+            self._mark_profile_idle(profile.id, slot)
         activity.record("error", f"grok CLI: {profile.name} answered {status}",
                          meta=raw.decode("utf-8", errors="replace")[:200])
         headers = grok_cli.client_response_headers(resp_headers)
@@ -4276,66 +4248,62 @@ class Gateway:
                 for key, pin in self._branch_pins.items() if pin.last_touch > cutoff
             ]
 
+    def _mark_profile_in_use(self, profile_id: str, slot: Optional[int] = None) -> int:
+        """Counts one request as in flight and returns its token: its
+        concurrency `slot`, when it already holds one."""
+        with self._lock:
+            if slot is None:
+                self._next_slot += 1
+                slot = self._next_slot
+            progress = self._slots.get(profile_id, {}).get(slot) or [0.0]
+            progress[0] = time.monotonic()
+            self._in_flight[slot] = (profile_id, progress)
+        return slot
+
     def _mark_profile_idle(self, profile_id: str, slot: Optional[int] = None) -> None:
-        """Moves a Profile out of `_in_flight` and starts its "Used now"
+        """Takes a request out of `_in_flight` and starts its Profile's "Used now"
         grace period — call with `self._lock` held. Centralized so every
         exit path (forced-return, rotate-and-continue, or a fully-drained
         response) records the same last-active timestamp; a call site that
-        only did `self._in_flight.discard(...)` would make that Profile's
+        only did `self._in_flight.pop(...)` would make that Profile's
         "Used now" pill vanish instantly instead of fading out like the
         others. The same exits give back the request's concurrency `slot`,
         when it holds one."""
-        self._in_flight.discard(profile_id)
-        self._in_flight_since.pop(profile_id, None)
+        self._in_flight.pop(slot, None)
         self._last_active[profile_id] = time.monotonic()
         if slot is not None and self._slots.get(profile_id, {}).pop(slot, None) is not None:
             self._slot_freed.notify_all()
 
-    def _wrap_with_in_flight_clear(self, chunks, profile_id: str, slot: Optional[int] = None,
-                                   connection=None):
-        """Clears profile_id from self._in_flight once its response is
-        fully drained — or, via the same `finally`-under-GeneratorExit
-        mechanism _wrap_with_usage_capture relies on (see its own
-        docstring), as soon as the client disconnects mid-stream instead of
-        staying marked "in use" forever.
+    def _settle_dropped_slots(self) -> None:
+        """Call with `self._lock` held."""
+        while self._dropped_slots:
+            self._mark_profile_idle(*self._dropped_slots.popleft())
 
-        A response holding a concurrency `slot` must give it back even when
-        it is never read at all, which a generator cannot promise, so it is
-        a _ServedBody instead; it also closes the upstream `connection`, so
-        the server stops working on an answer nobody will read before the
-        slot goes to the next request."""
-        if slot is not None:
-            def finish():
-                try:
-                    if connection is not None:
-                        connection.close()
-                finally:
-                    with self._lock:
-                        self._mark_profile_idle(profile_id, slot)
+    def _wrap_with_in_flight_clear(self, chunks, profile_id: str, slot: int, connection=None):
+        """Takes the request out of self._in_flight once its response is
+        fully drained, or as soon as the client disconnects mid-stream.
 
-            def dropped():
-                self._dropped_slots.append((profile_id, slot))
+        It must be given back even when it is never read at all, which a
+        generator cannot promise, so the body is a _ServedBody; that also
+        closes the upstream `connection`, so the server stops working on an
+        answer nobody will read before the slot goes to the next request."""
+        def finish():
+            try:
                 if connection is not None:
                     connection.close()
-
-            if chunks is None:
-                finish()
-                return chunks
-            return _ServedBody(chunks, finish, dropped, touch=lambda: self._touch_slot(profile_id, slot))
-
-        if chunks is None:
-            with self._lock:
-                self._mark_profile_idle(profile_id)
-            return chunks
-
-        def generator():
-            try:
-                yield from chunks
             finally:
                 with self._lock:
-                    self._mark_profile_idle(profile_id)
+                    self._mark_profile_idle(profile_id, slot)
 
-        return generator()
+        def dropped():
+            self._dropped_slots.append((profile_id, slot))
+            if connection is not None:
+                connection.close()
+
+        if chunks is None:
+            finish()
+            return chunks
+        return _ServedBody(chunks, finish, dropped, touch=lambda: self._touch_slot(slot))
 
     # How long a request waits for one of its Profile's max_concurrency
     # slots before it is answered 503. A streaming request gets the daemon's
@@ -4377,8 +4345,7 @@ class Gateway:
                     return None, "changed"
                 read_at = time.monotonic()
             with self._slot_freed:
-                while self._dropped_slots:
-                    self._mark_profile_idle(*self._dropped_slots.popleft())
+                self._settle_dropped_slots()
                 if client_gone is not None and client_gone.is_set():
                     return None, "client_gone"
                 rt = self._runtime.get(profile.id)
@@ -4399,14 +4366,12 @@ class Gateway:
                 self._slot_freed.wait(min(deadline - now, self._SLOT_POLL_SECONDS))
             waited = True
 
-    def _touch_slot(self, profile_id: str, slot: Optional[int]) -> None:
-        """Note progress on a held slot, so a long live stream is never
-        taken for a leaked one. One list item assignment: no lock needed."""
-        if slot is None:
-            return
-        record = self._slots.get(profile_id, {}).get(slot)
-        if record is not None:
-            record[0] = time.monotonic()
+    def _touch_slot(self, slot: int) -> None:
+        """Note progress on a request, so a long live stream is never taken
+        for a leaked one. One list item assignment: no lock needed."""
+        _, progress = self._in_flight.get(slot, (None, None))
+        if progress is not None:
+            progress[0] = time.monotonic()
 
     def _slots_busy_result(self, profile: Profile, is_subagent: bool, headers: dict) -> GatewayResult:
         """No slot came free in time: a 503 (an SSE error event, once the
@@ -4436,16 +4401,11 @@ class Gateway:
         """The body of seconds_since_last_activity, for callers that already
         hold self._lock — it is a plain Lock, not an RLock, so re-entering it
         from inside the routing critical section would deadlock."""
-        now = time.monotonic()
-        # A slot older than the cap is a leaked/hung request, not live use;
-        # ignore it here too so it can't wedge is_idle (and the updater)
-        # forever — the same bound in_flight_ids() applies.
-        if any(now - self._in_flight_since.get(pid, now) < self._IN_FLIGHT_MAX_SECONDS
-               for pid in self._in_flight):
+        if self._serving_now_locked():
             return 0.0
         if not self._last_active:
             return None
-        return max(0.0, now - max(self._last_active.values()))
+        return max(0.0, time.monotonic() - max(self._last_active.values()))
 
     def is_idle(self, minimum_idle_seconds: float) -> bool:
         """True when nothing has used the pool for at least that long.
@@ -4527,10 +4487,14 @@ class Gateway:
         an "is the pool busy" signal for a script (issue #3), so this is the
         unsmoothed view: live slots only, still bounded by
         _IN_FLIGHT_MAX_SECONDS so a leaked slot cannot pin it forever."""
-        now = time.monotonic()
         with self._lock:
-            return {pid for pid in self._in_flight
-                    if now - self._in_flight_since.get(pid, now) < self._IN_FLIGHT_MAX_SECONDS}
+            return self._serving_now_locked()
+
+    def _serving_now_locked(self) -> set[str]:
+        self._settle_dropped_slots()
+        now = time.monotonic()
+        return {pid for pid, progress in self._in_flight.values()
+                if now - progress[0] < self._IN_FLIGHT_MAX_SECONDS + self._silence_allowed.get(pid, 0)}
 
     def in_flight_ids(self) -> set[str]:
         """Profile ids to show as "Used now" — either a request is
@@ -4541,15 +4505,11 @@ class Gateway:
         indicator otherwise flicker on and off between ticks (or be missed
         entirely) instead of being reliably visible for a moment after real
         usage."""
-        now = time.monotonic()
         with self._lock:
-            recent = {pid for pid, ts in self._last_active.items()
-                      if now - ts < self._USED_NOW_GRACE_SECONDS}
-            # A slot older than the cap is a leaked/hung request, not live use;
-            # drop it so it can't pin "Used now" (and is_idle) indefinitely.
-            live = {pid for pid in self._in_flight
-                    if now - self._in_flight_since.get(pid, now) < self._IN_FLIGHT_MAX_SECONDS}
-            return live | recent
+            live = self._serving_now_locked()
+            now = time.monotonic()
+            return live | {pid for pid, ts in self._last_active.items()
+                           if now - ts < self._USED_NOW_GRACE_SECONDS}
 
     def runtime_snapshot(self) -> dict[str, ProfileRuntime]:
         """Read-only view of live per-Profile Rotation state, synced against

@@ -359,9 +359,7 @@ def test_status_exposes_an_unsmoothed_idle_signal(running_server, monkeypatch):
     assert body["serving_now"] == []
 
     gw = daemon._gateway
-    with gw._lock:
-        gw._in_flight.add("p-live")
-        gw._in_flight_since["p-live"] = __import__("time").monotonic()
+    gw._mark_profile_in_use("p-live")
 
     status, body = _request(f"{base}/api/status")
     assert body["serving_now"] == ["p-live"]
@@ -375,9 +373,9 @@ def test_status_idle_signal_ignores_a_leaked_in_flight_slot(running_server):
 
     base, _ = running_server
     gw = daemon._gateway
+    leaked = gw._mark_profile_in_use("p-leaked")
     with gw._lock:
-        gw._in_flight.add("p-leaked")
-        gw._in_flight_since["p-leaked"] = _time.monotonic() - (gw._IN_FLIGHT_MAX_SECONDS + 1)
+        gw._in_flight[leaked][1][0] -= gw._IN_FLIGHT_MAX_SECONDS + 1
         gw._last_active["p-leaked"] = _time.monotonic() - 30.0
 
     status, body = _request(f"{base}/api/status")
