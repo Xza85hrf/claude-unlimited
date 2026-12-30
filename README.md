@@ -940,7 +940,8 @@ it deliberately stays true for 15 minutes after the last request so the dashboar
 - **Help** — every CLI command, explained.
 
 Numbers update live, without refreshing. Usage bars shift amber then red as an account
-nears its threshold, so you see it coming.
+nears its threshold, so you see it coming. The dashboard is dark or light like your system,
+until you pick one on **Overview**; the choice is kept in that browser.
 
 Every view has its own URL — `/profiles`, `/stats`, `/activity`, `/settings`, `/help` — so you can
 bookmark one, reload without losing your place, and use the browser's back button.

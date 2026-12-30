@@ -333,11 +333,15 @@ function formatFutureRelative(isoString) {
 
 // ---- theme + chart-type preference (local UI state, not server-side) ----
 
-function applyTheme(theme) {
+// Which theme that is: currentTheme() in theme.js.
+function applyTheme() {
+  const theme = currentTheme();
   document.documentElement.classList.toggle('light-theme', theme === 'light');
   document.getElementById('appRoot').classList.toggle('light-theme', theme === 'light');
   document.querySelectorAll('[data-theme-choice]').forEach((el) => el.classList.toggle('on', el.dataset.themeChoice === theme));
-  localStorage.setItem('cu-theme', theme);
+  // The Statistics chart is painted in the theme's colours: the next poll draws it again.
+  _statsFingerprint = null;
+  _statsLastPoll = 0;
 }
 
 // Each chart card owns its own bars/round preference via a per-card toggle.
@@ -1034,6 +1038,7 @@ function statsDestroyPlot() {
 /// because the chart library measures its container to size the canvas.
 function mountStatsChart(host, buckets, series, granularity) {
   if (!host || !window.uPlot || !buckets || !buckets.length) return;
+  host.replaceChildren();   // the legend and tooltip of the chart before, when only its colours changed
 
   const labels = buckets.map((b) => statsAxisLabel(b.date || b.label, granularity));
   const xs = buckets.map((_, i) => i);
@@ -4614,8 +4619,12 @@ document.getElementById('testNotificationBtn').addEventListener('click', sendTes
 
 // Overview: theme, chart-type, refresh
 document.querySelectorAll('[data-theme-choice]').forEach((el) => {
-  el.addEventListener('click', () => applyTheme(el.dataset.themeChoice));
+  el.addEventListener('click', () => {
+    localStorage.setItem('cu-theme', el.dataset.themeChoice);
+    applyTheme();
+  });
 });
+_systemLight.addEventListener('change', applyTheme);
 document.querySelectorAll('.mini-chart-opt').forEach((el) => {
   el.addEventListener('click', () => {
     const target = el.closest('.mini-chart-toggle').dataset.chartTarget;
@@ -5260,7 +5269,7 @@ document.getElementById('imp_file').addEventListener('change', (e) => {
 
 wireCopyButtons();
 renderAddProfileTagRow();
-applyTheme(localStorage.getItem('cu-theme') || 'dark');
+applyTheme();
 applyMiniChartStyle('tokens', currentMiniChartStyle('tokens'));
 applyMiniChartStyle('model', currentMiniChartStyle('model'));
 applyMiniChartStyle('account', currentMiniChartStyle('account'));
