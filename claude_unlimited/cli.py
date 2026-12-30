@@ -2819,6 +2819,10 @@ def main(argv=None) -> int:
     purge_parser.add_argument("--port", type=int, default=DEFAULT_PORT)
 
     args, unknown = parser.parse_known_args(argv)
+    # The first "--" ends our own options. Handed on, it made plain text of
+    # every option behind it: `cu code -- -p hi` asked claude "-p hi".
+    if unknown[:1] == ["--"]:
+        unknown = unknown[1:]
     if args.cmd == "start":
         return start(args.port)
     if args.cmd == "status":
