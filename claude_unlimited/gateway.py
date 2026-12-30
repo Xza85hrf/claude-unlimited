@@ -22,6 +22,7 @@ from __future__ import annotations
 import http.client
 import itertools
 import json
+import math
 import random
 import threading
 import time
@@ -51,6 +52,7 @@ from .router import (
     fits,
     must_leave,
     observe,
+    quota_back_at,
     record_credits,
     recover_expired_cooldowns,
     week_blocked,
@@ -766,6 +768,7 @@ def _may_spend_credits(p: Profile, settings) -> bool:
 
 
 MESSAGE_ALL_EXHAUSTED = "Claude Unlimited — all profiles are out of capacity."
+MESSAGE_NO_ELIGIBLE = "[claude-unlimited] No eligible Profile is available right now."
 
 def _out_of_capacity(rt) -> bool:
     """Whether this Profile has no capacity left, as opposed to being
@@ -815,6 +818,14 @@ def _first_cooldown_end(snapshot, now: datetime, fit, attempted: set,
             and (rt.automatic or rt.profile_id == manual_ok)
             and fits(rt, fit) and rt.profile_id not in attempted]
     return min(ends) if ends else None
+
+
+def _retry_after(back_at: Optional[datetime]) -> dict:
+    """Seconds until the first Profile is back, so a client that honours
+    Retry-After waits for real capacity instead of hammering a daemon that
+    has none."""
+    wait = math.ceil((back_at - datetime.now(timezone.utc)).total_seconds()) if back_at is not None else 0
+    return {"retry-after": str(wait)} if wait > 0 else {}
 
 
 def _exhaustion_message(resets_at: Optional[datetime]) -> str:
@@ -980,7 +991,8 @@ class Gateway:
         # again (see _note_capacity_back).
         self._exhaustion_announced = False
         # Profile id -> why it was last made unavailable: "overloaded" (an
-        # upstream 503/529) or "network". Decides the no-eligible error type.
+        # upstream 503/529), "network" or "rate_limited". Decides the no-eligible
+        # error type.
         self._unavailable_cause: dict[str, str] = {}
         # Requests genuinely in flight right now: token -> (profile id,
         # [monotonic time of its last progress, ...]). A request is only
@@ -1586,13 +1598,7 @@ class Gateway:
                 # as an attempt. Side calls (token counting, the model list)
                 # are answered at once as before, and so is a "Take over"
                 # that is too small: no other account may replace it.
-                # The one manual-only Profile this turn could still get: the
-                # current one, or with per-branch routing only the one
-                # forced for subagents.
-                manual_ok = snapshot.current_profile_id
-                if branch is not None:
-                    subagent_profile = self._forced_subagent_profile(pool) if is_subagent else None
-                    manual_ok = subagent_profile.id if subagent_profile is not None else None
+                manual_ok = self._manual_only_allowed(pool, branch, is_subagent)
                 back_at = _first_cooldown_end(snapshot, now, fit, attempted, manual_ok)
                 wait = (back_at - datetime.now(timezone.utc)).total_seconds() if back_at is not None else None
                 if wait is not None and wait <= COOLDOWN_WAIT_SECONDS:
@@ -1614,7 +1620,7 @@ class Gateway:
             if decision.profile_id is None or decision.profile_id in attempted:
                 if forced_profile_id is not None:
                     activity.record("error", "Pinned Profile unavailable — request rejected",
-                                     meta=f"{held_to}: {decision.reason}, "
+                                     meta=f"{self._profile_name(pool, held_to)}: {decision.reason}, "
                                           f"client={_client_label(headers)}")
                     budget_blocked = self._runtime.get(held_to)
                     if budget_blocked is not None and budget_blocked.budget_unavailable:
@@ -1632,6 +1638,8 @@ class Gateway:
                                          error="provider_budget_unavailable",
                                          error_detail="No other account is free, and one has no budget left: its provider requires funding, or its monthly spend limit is reached.")
                 exhausted, resets_at = _capacity_exhaustion(snapshot, pool)
+                manual_ok = self._manual_only_allowed(pool, branch, is_subagent)
+                why, back_at = self._why_refused(pool, snapshot, fit, manual_ok, attempted)
                 # Said ONCE per outage, not once per request: a client that
                 # retries in a loop used to write an Activity line and raise a
                 # notification every time, burying the one line that mattered.
@@ -1643,26 +1651,19 @@ class Gateway:
                     else:
                         text = "No eligible Profile available — requests rejected"
                         note = "No eligible Profile is available — requests are being rejected."
-                    activity.record("error", text,
-                                     meta=f"last active was {previous_profile_id}, "
-                                          f"client={_client_label(headers)}")
+                    last = f"last active was {self._profile_name(pool, previous_profile_id)}, " \
+                        if previous_profile_id else ""
+                    activity.record("error", text, meta=f"{why} {last}client={_client_label(headers)}")
                     notifications.notify_if_enabled("needs_attention", "Claude Unlimited", note,
                                                       pool.settings)
-                error_headers = {}
-                if exhausted and resets_at is not None:
-                    # Seconds until the earliest window reopens, so a client
-                    # that honours Retry-After waits for real capacity instead
-                    # of hammering a daemon that has none.
-                    wait = int((resets_at - datetime.now(timezone.utc)).total_seconds())
-                    if wait > 0:
-                        error_headers["retry-after"] = str(wait)
+                error_headers = _retry_after(resets_at if exhausted else back_at)
                 if exhausted:
                     return GatewayResult(status=503, headers=error_headers, body_chunks=None, profile_id=None,
                                           error="all_profiles_exhausted",
                                           error_detail=_exhaustion_message(resets_at))
                 error, detail = self._no_eligible_cause(snapshot)
                 return GatewayResult(status=503, headers=error_headers, body_chunks=None, profile_id=None,
-                                      error=error, error_detail=detail)
+                                      error=error, error_detail=f"{detail or MESSAGE_NO_ELIGIBLE} {why}")
 
             profile = pool.get(decision.profile_id)
             attempted.add(profile.id)
@@ -2134,6 +2135,8 @@ class Gateway:
                                   profile_id=profile.id)
 
         with self._lock:
+            snapshot = PoolSnapshot(profiles=list(self._runtime.values()),
+                                    current_profile_id=self._current_profile_id)
             budget_blocked = any(
                 rt.budget_unavailable and rt.state == ProfileState.COOLDOWN
                 and (rt.automatic or rt.profile_id == self._current_profile_id)
@@ -2145,11 +2148,13 @@ class Gateway:
             return GatewayResult(status=402, headers={}, body_chunks=None, profile_id=None,
                                  error="provider_budget_unavailable",
                                  error_detail="No other account is free, and one has no budget left: its provider requires funding, or its monthly spend limit is reached.")
-        activity.record("error", "Rotation attempts exhausted without a usable Profile")
+        why, back_at = self._why_refused(pool, snapshot, fit, self._manual_only_allowed(pool, branch, is_subagent),
+                                         attempted)
+        activity.record("error", "Rotation attempts exhausted without a usable Profile", meta=why)
         notifications.notify_if_enabled("needs_attention", "Claude Unlimited",
                                           "Rotation attempts exhausted — no usable Profile was found.", pool.settings)
-        return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
-                              error="rotation_attempts_exhausted")
+        return GatewayResult(status=503, headers=_retry_after(back_at), body_chunks=None, profile_id=None,
+                              error="rotation_attempts_exhausted", error_detail=f"{MESSAGE_NO_ELIGIBLE} {why}")
 
     @unsaved_credentials.refreshing()
     def _maybe_check_oauth_credential(self, p: Profile, rt: ProfileRuntime) -> Optional[ProfileState]:
@@ -4699,6 +4704,55 @@ class Gateway:
         activity.record("error", f"{profile.name} — {text}",
                          meta="answer passed on to the client, which retries; the account stays in rotation")
 
+
+    def _manual_only_allowed(self, pool: Pool, branch, is_subagent: bool) -> Optional[str]:
+        """The one manual-only Profile a refused request could still get: the
+        current one, or with per-branch routing only the one forced for
+        subagents."""
+        if branch is None:
+            return self._current_profile_id
+        forced = self._forced_subagent_profile(pool) if is_subagent else None
+        return forced.id if forced is not None else None
+
+    def _why_refused(self, pool: Pool, snapshot, fit, manual_ok: Optional[str],
+                     attempted: set) -> tuple[str, Optional[datetime]]:
+        """(why each Profile cannot serve this request and which one is back
+        first, when that is)."""
+        reasons, back = [], []
+        for rt in snapshot.profiles:
+            until = None
+            if rt.state == ProfileState.DISABLED:
+                why = "switched off"
+            elif rt.state == ProfileState.AUTH_INVALID:
+                why = "needs re-authentication"
+            elif rt.state == ProfileState.COOLDOWN and rt.budget_unavailable:
+                why = "no budget left"
+            elif not rt.automatic and rt.profile_id != manual_ok:
+                why = "manual only"
+            elif not fits(rt, fit):
+                why = "this conversation is too long for it"
+            elif rt.state == ProfileState.COOLDOWN:
+                why, until = "cooling down", rt.cooldown_until
+                why += {"overloaded": " after an overload", "network": " after a network error",
+                        "rate_limited": " after a rate limit"}.get(self._unavailable_cause.get(rt.profile_id), "")
+            elif rt.state in (ProfileState.EXHAUSTED, ProfileState.DRAINING):
+                why, until = "out of quota", quota_back_at(rt)
+                if rt.state == ProfileState.DRAINING:
+                    why = "past its switch threshold"
+            else:
+                why = "already tried" if rt.profile_id in attempted else "not available for this request"
+            name = self._profile_name(pool, rt.profile_id)
+            reasons.append(f"{name}: {why}")
+            if until is not None:
+                back.append((until, name))
+        text = "; ".join(reasons) + "." if reasons else "No Profile has been added."
+        if not back:
+            return text, None
+        until, name = min(back)
+        local = until.astimezone()
+        day = "" if local.date() == datetime.now().date() else f"{local:%Y-%m-%d} "
+        return f"{text} {name} is back first, at {day}{local:%H:%M}.", until
+
     def _no_eligible_cause(self, snapshot) -> tuple:
         """(error code, message) when no Profile can serve and quota is not
         the reason: says whether the provider was overloaded (the only case
@@ -4749,5 +4803,7 @@ class Gateway:
         snapshot = PoolSnapshot(profiles=list(self._runtime.values()), current_profile_id=self._current_profile_id)
         updated = observe(snapshot, profile_id, observation, now or datetime.now(timezone.utc))
         self._runtime = {rt.profile_id: rt for rt in updated.profiles}
+        if isinstance(observation, ShortRateLimit):
+            self._unavailable_cause[profile_id] = "rate_limited"
         if isinstance(observation, UsageSnapshot):
             self._usage_observed_at[profile_id] = time.time()

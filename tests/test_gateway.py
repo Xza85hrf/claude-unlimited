@@ -2318,6 +2318,70 @@ def test_a_pool_that_is_merely_unreachable_is_not_reported_as_exhausted(pool_env
     assert result.error == "upstream_unreachable" and "out of capacity" not in result.error_detail
 
 
+@pytest.fixture
+def activity_lines(monkeypatch):
+    lines = []
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: lines.append((text, meta)))
+    return lines
+
+
+def test_a_refusal_says_why_each_account_is_out_and_which_is_back_first(pool_env, activity_lines, slept):
+    save_pool(Pool(profiles=[
+        Profile(id="1", name="Login", kind="oauth", automatic=True, enabled=True),
+        Profile(id="2", name="Cooling", kind="oauth", automatic=True, enabled=True),
+        Profile(id="3", name="Week", kind="codex", automatic=True, enabled=True),
+        Profile(id="4", name="Off", kind="oauth", automatic=True, enabled=False),
+        Profile(id="5", name="Manual", kind="oauth", automatic=False, enabled=True),
+    ]))
+    gw = Gateway(transport=lambda req: pytest.fail("nothing can serve"))
+    gw.runtime_snapshot()
+    gw._current_profile_id = "1"
+    now = datetime.now(timezone.utc)
+    gw._observe("1", AuthInvalid(), now)
+    gw._observe("2", ShortRateLimit(retry_after_seconds=1800), now)
+    # The five hours are back sooner, but the week is what is spent.
+    gw._observe("3", UsageSnapshot(percent=30, resets_at=now + timedelta(minutes=1), confidence="measured",
+                                   percent_7d=100, resets_at_7d=now + timedelta(days=2)), now)
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+
+    why = ("Login: needs re-authentication; Cooling: cooling down after a rate limit; Week: out of quota; "
+           "Off: switched off; Manual: manual only. Cooling is back first, at ")
+    assert (result.status, result.error) == (503, "no_eligible_profile")
+    assert result.error_detail.startswith(f"[claude-unlimited] No eligible Profile is available right now. {why}")
+    assert f"{now.astimezone() + timedelta(minutes=30):%H:%M}." in result.error_detail
+    assert 1700 < int(result.headers["retry-after"]) <= 1800
+    [meta] = [meta for text, meta in activity_lines if "requests rejected" in text]
+    assert meta.startswith(why) and "last active was Login, client=" in meta
+
+
+def test_a_refusal_with_nothing_to_wait_for_has_no_retry_after(pool_env, activity_lines):
+    save_pool(Pool(profiles=[Profile(id="1", name="Off", kind="oauth", enabled=False)]))
+    result = Gateway(transport=lambda req: pytest.fail("nothing can serve")).handle("POST", "/v1/messages", {}, b"{}")
+    assert result.error_detail.endswith("right now. Off: switched off.") and result.headers == {}
+    assert "last active" not in activity_lines[-1][1]
+
+
+def test_a_request_that_failed_everywhere_says_why(pool_env, activity_lines, monkeypatch):
+    monkeypatch.setattr(gateway_module, "secret_store", FakeSecretStore({str(i): "tok" for i in range(4)}))
+    save_pool(Pool(profiles=[Profile(id=str(i), name=f"P{i}", kind="oauth", automatic=True, enabled=True)
+                             for i in range(4)]))
+    spent = {"anthropic-ratelimit-unified-5h-status": "rejected",
+             "anthropic-ratelimit-unified-5h-reset": str(int(real_time.time()) + 600)}
+    result = Gateway(transport=lambda req: fake_response(429, spent)).handle("POST", "/v1/messages", {}, b"{}")
+    assert result.error == "rotation_attempts_exhausted"
+    assert 0 < int(result.headers["retry-after"]) <= 600
+    assert all(f"P{i}: out of quota" in result.error_detail for i in range(4))
+    assert "P3: " in activity_lines[-1][1]
+
+
+def test_a_pinned_account_that_cannot_serve_is_named_in_activity(pool_env, activity_lines):
+    save_pool(Pool(profiles=[Profile(id="0a1b", name="Work", kind="oauth", enabled=False)]))
+    Gateway(transport=lambda req: pytest.fail("nothing can serve")).handle(
+        "POST", "/v1/messages", {}, b"{}", forced_profile_id="0a1b")
+    assert activity_lines[-1][1].startswith("Work: ")
+
+
 def test_capacity_coming_back_is_recorded_and_re_arms_the_announcement(monkeypatch, pool_env):
     recorded = []
     monkeypatch.setattr("claude_unlimited.gateway.activity.record",

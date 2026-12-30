@@ -179,6 +179,8 @@ their own pointer, so they never move the account Claude Code is on.
   20 seconds, waits for it once instead of getting a 503, or instead of being told to compact
   because the accounts that are free cannot hold the conversation. Waiting turns resume a
   random moment apart, up to 2 seconds after the cooldown ends.
+- A turn refused with a 503 says for each Profile why it cannot serve and which one is back
+  first, in the answer, in `Retry-After` and in Activity.
 - An account whose credential was rejected shows "needs re-auth" and tries its own refresh
   token to recover, rather than waiting for a manual re-login.
 - An `api` or `codex` Profile with `max_concurrency` takes at most that many turns at once; with
