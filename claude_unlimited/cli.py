@@ -2287,7 +2287,13 @@ def add_account() -> int:
 
     config_dir = CLAUDE_ACCOUNTS_DIR / secrets.token_hex(8)
     config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _add_account_in(config_dir)
+    finally:
+        _drop_plaintext_login(config_dir, ".credentials.json")
 
+
+def _add_account_in(config_dir: Path) -> int:
     print("Opening your browser to log into the account you want to add — this uses an isolated")
     print("Claude Code session, so it will NOT log out or affect any other account already signed")
     print("into `claude` on this machine.\n")
@@ -2366,7 +2372,13 @@ def add_codex_account() -> int:
 
     config_dir = CODEX_ACCOUNTS_DIR / secrets.token_hex(8)
     config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _add_codex_account_in(config_dir)
+    finally:
+        _drop_plaintext_login(config_dir, "auth.json")
 
+
+def _add_codex_account_in(config_dir: Path) -> int:
     print("Opening your browser to log into the ChatGPT/Codex account you want to add — this uses")
     print("an isolated CODEX_HOME, so it will NOT affect any other Codex login on this machine.\n")
 
@@ -2508,13 +2520,13 @@ def _add_grok_account_in(home: Path, device_auth: bool) -> int:
 
 def _drop_plaintext_login(config_dir: Path, filename: str) -> None:
     """Deletes the plaintext token file a login tool wrote, once its contents
-    are in the OS keystore.
+    are in the OS keystore, and also when they could not be saved.
 
     `codex login` writes auth.json and `claude auth login` writes
     .credentials.json off macOS. Nothing reads either again — requests and
     refreshes use the keystore copy — so keeping them only leaves a live
     refresh token on disk. The directory itself stays: reauth logs in there
-    again. Best-effort: the account is already saved."""
+    again. Best-effort: it must not replace what the command has to say."""
     try:
         (config_dir / filename).unlink(missing_ok=True)
     except OSError:
@@ -2668,7 +2680,17 @@ def reauth(port: int) -> int:
     config_dir = (Path(target.claude_config_dir) if target.claude_config_dir
                   else CLAUDE_ACCOUNTS_DIR / secrets.token_hex(8))
     config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _reauth_in(target, config_dir, fresh_dir)
+    finally:
+        # Another folder, set by hand in config.json, can hold a login of the
+        # user's own.
+        folder = config_dir.resolve()
+        if CLAUDE_ACCOUNTS_DIR.resolve() in (folder, *folder.parents):
+            _drop_plaintext_login(config_dir, ".credentials.json")
 
+
+def _reauth_in(target, config_dir: Path, fresh_dir: bool) -> int:
     print("Opening your browser to log back into this account — this uses an isolated")
     print("Claude Code session, so it will NOT log out or affect any other account already signed")
     print("into `claude` on this machine.\n")
@@ -2707,7 +2729,8 @@ def reauth(port: int) -> int:
             name=target.name, account_uuid=account.account_uuid, credential=imported.access_token,
             plan=anthropic_oauth.plan_from_account(account),
             refresh_token=imported.refresh_token, expires_at=imported.expires_at,
-            claude_config_dir=str(config_dir),
+            # A folder it has already stays; one set by hand would be refused here.
+            claude_config_dir=str(config_dir) if fresh_dir else None,
         )
     except (profile_repo.ValidationError, profile_repo.ProfileRepositoryError) as exc:
         print(f"Logged in, but could not save the profile: {exc}", file=sys.stderr)
@@ -2715,7 +2738,6 @@ def reauth(port: int) -> int:
             _discard_login_dir(config_dir, claude=True)
         return 1
 
-    _drop_plaintext_login(config_dir, ".credentials.json")
     print(f"\n{profile.name} is re-authenticated — the daemon will pick it back up automatically.")
     return 0
 
