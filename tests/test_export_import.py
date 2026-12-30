@@ -1,4 +1,5 @@
 import json
+import threading
 
 import pytest
 
@@ -195,8 +196,9 @@ def test_export_then_apply_import_roundtrips_token_threshold(env):
     parsed = ei.import_bundle(bundle, passphrase="correct horse battery staple")
     assert parsed.profiles[0]["token_threshold"] == 250000
 
-    # No account_uuid on an api-kind Profile — nothing to match against, so
-    # this exercises apply_import's ADD path (a fresh new_profile row).
+    # Into an empty Pool, so this exercises apply_import's ADD path (a fresh
+    # new_profile row).
+    profile_repo.reset_all_profiles()
     result = ei.apply_import(parsed, import_profiles=True, import_settings=False)
     assert result["profiles_added"] == 1
     imported = [p for p in load_pool().profiles if p.name == "X"][-1]
@@ -215,9 +217,162 @@ def test_export_then_apply_import_roundtrips_both_model_fields(env):
     assert parsed.profiles[0]["force_model"] == "local-coder-model"
     assert parsed.profiles[0]["default_model"] == "local-fallback-model"
 
+    profile_repo.reset_all_profiles()
     ei.apply_import(parsed, import_profiles=True, import_settings=False)
     imported = [p for p in load_pool().profiles if p.name == "Local"][-1]
     assert (imported.force_model, imported.default_model) == ("local-coder-model", "local-fallback-model")
+
+    profile_repo.update_profile(imported.id, force_model=None, default_model="another-model")
+    ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy="use_imported")
+    [imported] = load_pool().profiles
+    assert (imported.force_model, imported.default_model) == ("local-coder-model", "local-fallback-model")
+
+
+def _key_account(name, credential="test-key-1234", base_url="http://127.0.0.1:5566", **more):
+    return profile_repo.create_profile(name=name, kind="api", credential=credential, base_url=base_url, **more)
+
+
+@pytest.mark.parametrize(("conflict_strategy", "counted"), [
+    ("keep_existing", "profiles_skipped"), ("use_imported", "profiles_updated")])
+def test_importing_an_api_key_account_again_adds_no_copy(env, conflict_strategy, counted):
+    _key_account("Key")
+    _key_account("Anthropic key", base_url=None)
+    profile_repo.create_profile(name="Max", kind="oauth", credential="tok-long-enough", account_uuid="u1")
+    parsed, before = ei.import_bundle(_round_trip_bundle(), passphrase="hunter22"), load_pool().profiles
+
+    result = ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy=conflict_strategy)
+
+    assert result == {**result, "profiles_added": 0, counted: 3}
+    assert [(p.id, p.name) for p in load_pool().profiles] == [(p.id, p.name) for p in before]
+
+
+@pytest.mark.parametrize("other", [
+    {"credential": "test-key-5678"},
+    {"base_url": "http://127.0.0.1:7788"},
+    {"auth_mode": "bearer"},
+    {"kind": "gemini"},
+])
+def test_an_import_adds_an_account_with_another_key_or_server(env, other):
+    mine = _key_account("Mine")
+    row = {"name": "Mine", "kind": "api", "auth_mode": "api_key", "base_url": "http://127.0.0.1:5566",
+           "credential": "test-key-1234", **other}
+    parsed = ei.ParsedBundle(profiles=[row], settings=None, activity=None)
+
+    result = ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy="use_imported")
+
+    assert result == {**result, "profiles_added": 1, "profiles_updated": 0}
+    assert load_pool().profiles[0] == mine and env.get_token(mine.id) == "test-key-1234"
+
+
+def test_an_account_at_another_server_is_added_beside_a_row_for_the_known_one(env):
+    """The key of the account here is read for the first row, and the second one has it too."""
+    mine = _key_account("Mine")
+    row = {"name": "Mine", "kind": "api", "auth_mode": "api_key"}
+    parsed = ei.ParsedBundle(settings=None, activity=None, profiles=[
+        {**row, "base_url": mine.base_url, "credential": "test-key-other"},
+        {**row, "base_url": "http://127.0.0.1:7788", "credential": "test-key-1234"}])
+
+    result = ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy="use_imported")
+
+    assert result == {**result, "profiles_added": 2, "profiles_updated": 0}
+    assert load_pool().profiles[0] == mine
+
+
+def test_use_imported_brings_an_api_key_account_back_to_its_backup(env):
+    mine = _key_account("Work", default_model="model-a")
+    parsed = ei.import_bundle(_round_trip_bundle(), passphrase="hunter22")
+    for changes in ({"name": "Renamed"}, {"default_model": "model-b"}):
+        profile_repo.update_profile(mine.id, **changes)
+        ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy="use_imported")
+        [p] = load_pool().profiles
+        assert (p.id, p.name, p.default_model) == (mine.id, "Work", "model-a")
+
+
+@pytest.mark.parametrize("field", ["default_model", "force_model", "codex_model"])
+@pytest.mark.parametrize("conflict_strategy", ["keep_existing", "use_imported"])
+def test_an_import_leaves_an_account_for_another_model_of_the_same_server_alone(env, conflict_strategy, field):
+    _key_account("Small", **{field: "small-model"})
+    parsed = ei.import_bundle(_round_trip_bundle(), passphrase="hunter22")
+    profile_repo.reset_all_profiles()
+    _key_account("Large", **{field: "large-model"})
+
+    ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy=conflict_strategy)
+
+    assert {p.name: getattr(p, field) for p in load_pool().profiles} == {"Large": "large-model", "Small": "small-model"}
+
+
+@pytest.mark.parametrize("conflict_strategy", ["keep_existing", "use_imported"])
+def test_accounts_with_one_name_server_and_key_are_told_apart_by_model(env, conflict_strategy):
+    small = _key_account("Local", default_model="small-model")
+    _key_account("Local", default_model="large-model")
+    parsed = ei.import_bundle(_round_trip_bundle(), passphrase="hunter22")
+    profile_repo.delete_profile(small.id)
+
+    ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy=conflict_strategy)
+
+    assert sorted(p.default_model for p in load_pool().profiles) == ["large-model", "small-model"]
+
+
+def test_accounts_sharing_server_and_key_are_told_apart_by_name(env):
+    """One local server, one key, an account for each of its models."""
+    _key_account("Small", default_model="small-model")
+    large = _key_account("Large", default_model="large-model")
+    parsed = ei.import_bundle(_round_trip_bundle(), passphrase="hunter22")
+    both = {"Small": "small-model", "Large": "large-model"}
+
+    profile_repo.update_profile(large.id, name="Renamed")
+    ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy="use_imported")
+    assert {p.name: p.default_model for p in load_pool().profiles} == both
+
+    profile_repo.delete_profile(load_pool().profiles[0].id)
+    ei.apply_import(parsed, import_profiles=True, import_settings=False)
+    assert {p.name: p.default_model for p in load_pool().profiles} == both
+
+    parsed.profiles.pop()
+    ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy="use_imported")
+    assert {p.name: p.default_model for p in load_pool().profiles} == both
+
+
+def test_an_import_restores_an_api_key_account_whose_stored_key_is_gone(env):
+    mine = _key_account("Key")
+    parsed = ei.import_bundle(_round_trip_bundle(), passphrase="hunter22")
+    env.delete_token(mine.id)
+
+    ei.apply_import(parsed, import_profiles=True, import_settings=False)
+
+    assert [env.has_token(p.id) for p in load_pool().profiles] == [False, True]
+
+
+def test_a_keystore_that_does_not_answer_is_asked_once_an_account_and_holds_up_no_save(env, monkeypatch):
+    """A locked keyring waits for its password, a minute or for ever."""
+    mine = [_key_account(name).id for name in ("One", "Two")]
+    parsed, asked = ei.import_bundle(_round_trip_bundle(), passphrase="hunter22"), []
+
+    def no_answer(profile_id):
+        save = threading.Thread(target=profile_repo.update_profile, args=(mine[0],), kwargs={"priority": 1})
+        save.start()
+        save.join(timeout=2)
+        asked.append((profile_id, "waits" if save.is_alive() else "saved"))
+        raise RuntimeError("no answer")
+
+    monkeypatch.setattr(env, "get_token", no_answer)
+    ei.apply_import(parsed, import_profiles=True, import_settings=False)
+
+    assert asked == [(profile_id, "saved") for profile_id in mine]
+
+
+def test_an_import_reads_no_stored_login_it_does_not_have_to_compare(env, monkeypatch):
+    """A read can make the keystore ask the user to unlock it."""
+    mine = _key_account("Here")
+    _key_account("Elsewhere", base_url="http://127.0.0.1:7788")
+    profile_repo.create_profile(name="Max", kind="oauth", credential="tok-long-enough", account_uuid="u1")
+    parsed, read = ei.import_bundle(_round_trip_bundle(), passphrase="hunter22"), []
+    parsed.profiles.pop(1)
+    monkeypatch.setattr(env, "get_token", lambda pid, get=env.get_token: read.append(pid) or get(pid))
+
+    ei.apply_import(parsed, import_profiles=True, import_settings=False)
+
+    assert read == [mine.id]
 
 
 def test_apply_import_settings(env):
