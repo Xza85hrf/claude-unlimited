@@ -182,6 +182,28 @@ def test_update_credential_raw_stores_the_blob_as_is_and_stamps_credential_updat
     assert profiles.list_profiles()[0].credential_updated_at is not None
 
 
+@pytest.mark.parametrize("save", ["update_credential", "update_credential_raw"])
+def test_a_login_renewed_while_its_profile_was_removed_is_not_kept(fake_store, save):
+    gone = profiles.create_profile(name="Gone", kind="oauth", credential="sk-ant-12345678", account_uuid="u1")
+    stays = profiles.create_profile(name="Stays", kind="oauth", credential="sk-ant-87654321", account_uuid="u2")
+    profiles.delete_profile(gone.id)
+
+    for p in (gone, stays):
+        getattr(profiles, save)(p.id, "sk-ant-renewed")
+
+    assert fake_store.tokens == {stays.id: "sk-ant-renewed"}
+    said = [e.text for e in activity.list_events()]
+    assert not any(gone.id in text for text in said)
+    assert ("Stays credential refreshed" in said) == (save == "update_credential")
+
+
+def test_a_missing_config_file_costs_no_login(fake_store, tmp_path):
+    p = profiles.create_profile(name="X", kind="oauth", credential="sk-ant-12345678", account_uuid="u1")
+    (tmp_path / "config.json").unlink()
+    profiles.update_credential(p.id, "sk-ant-renewed")
+    assert fake_store.tokens == {p.id: "sk-ant-renewed"}
+
+
 def test_create_rolls_back_keychain_if_config_save_fails(fake_store, monkeypatch):
     def boom(pool):
         raise OSError("disk full")

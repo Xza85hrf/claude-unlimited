@@ -14,9 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from claude_unlimited import activity, daemon, gateway, oauth_login, openai_bridge, unsaved_credentials, updater
+from claude_unlimited import activity, config, daemon, gateway, oauth_login, openai_bridge, unsaved_credentials, updater
 from claude_unlimited import profiles as profile_repo
-from claude_unlimited.config import Settings
+from claude_unlimited.config import Pool, Profile, Settings, save_pool
 
 # A daemon of its own process. The provider takes a second to answer a refresh;
 # the keystore is a file, which refuses the first argv[3] saves.
@@ -235,6 +235,34 @@ def test_an_automatic_update_waits_for_the_save(monkeypatch, held):
     held.locked = False
     daemon._run_update_check(Settings(update_mode="auto_install"))
     assert modes == ["auto_download", "auto_install"]
+
+
+@pytest.mark.parametrize(("config_json", "holding"), [
+    ('{"profiles": []}', []), ('{"profiles": [{"id": "p", "name": "Work"}]}', ["Work"]), ("{", ["Work"])])
+def test_only_an_account_removed_during_its_refresh_is_not_held(monkeypatch, held, config_json, holding):
+    """The provider answers a moment after the account is gone, and the
+    keystore is locked: nobody needs that login, and no restart waits for it."""
+    unsaved_credentials.forget_all()
+    lines = []
+    monkeypatch.setattr(activity, "record", lambda *a, **k: lines.append(a))
+    config.CONFIG_FILE.write_text(config_json)
+    gateway.Gateway._save_refreshed_oauth(
+        Profile(id="p", name="Work", kind="oauth"), SimpleNamespace(refresh_token="r0"),
+        oauth_login.LoginTokens("a1" * 40, "r1", None))
+    assert unsaved_credentials.save_held(5) == holding
+    assert len(lines) == len(holding)
+
+
+def test_a_late_save_leaves_no_login_of_an_account_removed_meanwhile(monkeypatch, held):
+    save_pool(Pool(profiles=[Profile(id="p", name="Work", kind="oauth", account_uuid="u1")]))
+
+    def prompt(profile_id, blob):   # the account is removed while the keystore asks for its password
+        profile_repo.delete_profile(profile_id)
+        held.stored = blob
+    monkeypatch.setattr(profile_repo.secret_store, "set_token", prompt)
+    monkeypatch.setattr(profile_repo.secret_store, "delete_token", lambda profile_id: setattr(held, "stored", None))
+    assert unsaved_credentials.save_held(5) == []
+    assert held.stored is None
 
 
 def test_a_stop_that_could_not_save_says_which_account(monkeypatch, held):
