@@ -251,6 +251,37 @@ def test_delete_profile_removes_config_and_credential(fake_store):
     assert not fake_store.has_token(p.id)
 
 
+def _no_answer(profile_id):
+    raise RuntimeError("no answer")
+
+
+@pytest.mark.parametrize("remove", [lambda p: profiles.delete_profile(p.id), lambda p: profiles.reset_all_profiles()])
+def test_a_removal_ends_and_says_so_when_the_keystore_does_not_answer(fake_store, monkeypatch, tmp_path, remove):
+    login_dir = tmp_path / "claude-accounts" / "aaa"
+    login_dir.mkdir(parents=True)
+    p = profiles.create_profile(name="X", kind="oauth", credential="sk-ant-12345678", account_uuid="acct-x",
+                                claude_config_dir=str(login_dir))
+    monkeypatch.setattr(fake_store, "delete_token", _no_answer)
+    remove(p)
+    assert profiles.list_profiles() == [] and not login_dir.exists()
+    [event] = activity.list_events(category="error")
+    assert (event.text, event.meta) == ("X — its credential may still be in the keystore", "no answer")
+
+
+def test_a_refused_profile_keeps_its_reason_when_the_keystore_does_not_answer(fake_store, monkeypatch):
+    profiles.create_profile(name="A", kind="api", credential="sk-ant-11111111", forced_for_subagents=True)
+    monkeypatch.setattr(fake_store, "delete_token", _no_answer)
+    with pytest.raises(profiles.ValidationError, match="already the forced subagent profile"):
+        profiles.create_profile(name="B", kind="api", credential="sk-ant-22222222", forced_for_subagents=True)
+
+    def disk_full(pool):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(profiles, "save_pool", disk_full)
+    with pytest.raises(profiles.ProfileRepositoryError, match="disk full"):
+        profiles.create_profile(name="C", kind="api", credential="sk-ant-33333333")
+
+
 def test_delete_missing_profile_raises(fake_store):
     with pytest.raises(profiles.ProfileRepositoryError):
         profiles.delete_profile("nonexistent")

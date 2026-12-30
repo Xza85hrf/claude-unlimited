@@ -238,6 +238,15 @@ def _save_credential(profile_id: str, stored: str) -> None:
         raise ProfileRepositoryError(f"Could not store credential in Keychain: {exc}") from exc
 
 
+def _delete_credential(p: Profile) -> None:
+    """A keystore that does not answer must not stop a removal halfway. The
+    credential may still be in it then, and no Profile names it any more."""
+    try:
+        secret_store.delete_token(p.id)
+    except RuntimeError as exc:   # every backend's SecretStoreError
+        activity.record("error", f"{p.name} — its credential may still be in the keystore", meta=str(exc)[:200])
+
+
 def _checked_credential(credential) -> str:
     """A pasted token or key as it is stored: stripped, and refused when no
     request could carry it."""
@@ -439,13 +448,13 @@ def create_profile(
             try:
                 pool.profiles, released = _claim_forced_subagents(pool.profiles, profile)
             except ValidationError:
-                secret_store.delete_token(profile.id)
+                _delete_credential(profile)
                 raise
         pool.profiles.append(profile)
         try:
             save_pool(pool)
         except Exception as exc:
-            secret_store.delete_token(profile.id)
+            _delete_credential(profile)
             raise ProfileRepositoryError(f"Could not save profile metadata, rolled back Keychain entry: {exc}") from exc
 
     activity.record("config", f"{profile.name} added", meta=f"kind={profile.kind}")
@@ -668,7 +677,7 @@ def delete_profile(profile_id: str) -> None:
     # Credential deleted last: if the process dies right after save_pool,
     # an orphaned Keychain entry is harmless, whereas a config row
     # referencing a missing secret is not.
-    secret_store.delete_token(profile_id)
+    _delete_credential(existing)
     unsaved_credentials.forget(profile_id)
     _remove_isolated_login_artifacts(existing)
     activity.record("config", f"{existing.name} removed")
@@ -747,7 +756,7 @@ def reset_all_profiles() -> int:
     failed = None
     for p in removed:
         try:
-            secret_store.delete_token(p.id)
+            _delete_credential(p)
         except Exception as exc:  # noqa: BLE001 - raised below
             failed = exc
         unsaved_credentials.forget(p.id)
