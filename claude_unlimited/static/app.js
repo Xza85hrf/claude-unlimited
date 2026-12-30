@@ -3745,7 +3745,7 @@ async function loadProcessStats(opts = {}) {
     const memEl = document.getElementById('processMemoryValue');
     const upEl = document.getElementById('processUptimeValue');
     if (pidEl) pidEl.textContent = String(p.pid);
-    if (memEl) memEl.textContent = `${p.memory_mb.toFixed(1)} MB`;
+    if (memEl) memEl.textContent = p.memory_mb == null ? '—' : `${p.memory_mb.toFixed(1)} MB`;
     if (upEl) upEl.textContent = formatDuration(p.uptime_seconds);
 
     const restartBtn = document.getElementById('restartProcessBtn');
