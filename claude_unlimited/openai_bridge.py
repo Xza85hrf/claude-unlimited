@@ -682,11 +682,8 @@ def run(profile: Profile, stored_credential: str, body: bytes,
         if model != candidates[-1] and (model in no_access or _looks_like_model_rejection(status, text)):
             continue
 
-        def _error_chunks(raw: bytes = raw) -> Iterator[bytes]:
-            message = raw.decode("utf-8", errors="replace")[:2000] or f"HTTP {status}"
-            yield json.dumps({"type": "error", "error": {"type": "api_error", "message": message}}).encode("utf-8")
-
-        return OpenAIBridgeResult(status=status, headers=response_headers, body_chunks=_error_chunks(),
+        payload = json.dumps(openai_translate.error_from_answer(status, text)).encode("utf-8")
+        return OpenAIBridgeResult(status=status, headers=response_headers, body_chunks=iter([payload]),
                                   # Refused on every model there is: that is
                                   # the key, so classify it as a bare 403.
                                   error_text=None if no_access.issuperset(candidates) else text)

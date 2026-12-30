@@ -444,6 +444,44 @@ def test_run_returns_error_status_without_attempting_sse_parse(monkeypatch):
     assert b"invalid token" in combined
 
 
+@pytest.mark.parametrize("status, expected", [
+    (400, "invalid_request_error"), (401, "authentication_error"), (402, "billing_error"),
+    (403, "permission_error"), (404, "not_found_error"), (409, "conflict_error"),
+    (413, "request_too_large"), (422, "invalid_request_error"), (429, "rate_limit_error"),
+    (500, "api_error"), (502, "api_error"), (503, "overloaded_error"), (504, "timeout_error"),
+    (529, "overloaded_error"),
+])
+def test_a_providers_error_gets_the_type_anthropic_gives_that_status(monkeypatch, status, expected):
+    body = json.dumps({"error": {"type": "server_words", "message": "What went wrong."}}).encode()
+    _install_fake_connection(monkeypatch, FakeHTTPResponse(status, {}, body))
+    result = run(_subscription_profile(), _cred(), json.dumps({"messages": []}).encode())
+    assert result.status == status
+    assert json.loads(b"".join(result.body_chunks)) == {
+        "type": "error", "error": {"type": expected, "message": "What went wrong."}}
+    assert result.error_text == body.decode()   # the account is still judged by the whole body
+
+
+@pytest.mark.parametrize("body, message", [
+    (b'{"code": "odd", "error": "No such thing."}', "No such thing."),
+    (b'{"detail": "Unsupported parameter: x"}', "Unsupported parameter: x"),
+    (b'{"error": {"code": "odd"}, "message": "No such thing."}', "No such thing."),
+    (b'{"error": "Bad Gateway", "message": "No such thing."}', "No such thing."),
+    (b'{"error": {"message": " "}, "detail": "No such thing."}', "No such thing."),
+    (b"[" * 200_000, "[" * 2000),
+    (b'{"error": {"code": "odd"}}', '{"error": {"code": "odd"}}'),
+    (b'{"error": {"code": "odd", "message": " "}}', '{"error": {"code": "odd", "message": " "}}'),
+    (b'{"detail": [{"msg": "odd"}]}', '{"detail": [{"msg": "odd"}]}'),
+    (b'["odd"]', '["odd"]'),
+    (b"<html>Bad gateway</html>", "<html>Bad gateway</html>"),
+    (b"x" * 2001, "x" * 2000),
+    (b"\n", "HTTP 502"),
+])
+def test_a_providers_error_in_any_shape_keeps_its_words(monkeypatch, body, message):
+    _install_fake_connection(monkeypatch, FakeHTTPResponse(502, {}, body))
+    result = run(_subscription_profile(), _cred(), json.dumps({"messages": []}).encode())
+    assert json.loads(b"".join(result.body_chunks))["error"] == {"type": "api_error", "message": message}
+
+
 def test_run_raises_bridge_error_on_connection_failure(monkeypatch):
     def factory(host, port, timeout=None):
         raise OSError("DNS resolution failed")

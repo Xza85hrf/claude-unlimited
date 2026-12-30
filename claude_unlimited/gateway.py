@@ -2445,7 +2445,7 @@ class Gateway:
         # always the same clean content-type — nothing upstream-specific
         # to preserve.
         # A non-2xx result carries a single plain-JSON error object
-        # (openai_bridge.run()'s _error_chunks()), never SSE — only a real
+        # (openai_translate.error_from_answer()), never SSE — only a real
         # 200 is actually the translated event stream.
         content_type = "text/event-stream; charset=utf-8" if result.status < 300 else "application/json"
         client_headers = {"content-type": content_type}
