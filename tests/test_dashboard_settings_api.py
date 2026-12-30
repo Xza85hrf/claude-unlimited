@@ -243,3 +243,98 @@ def test_context_1m_accepts_force_1m_and_the_preview_says_so(running_server):
     status, body = _request(f"{base}/api/settings", "PATCH", {"context_1m": "force_2m"},
                             headers={"X-CSRF-Token": csrf})
     assert status == 400
+
+
+def _logged(base):
+    """What Activity says about the settings, oldest first."""
+    _, body = _request(f"{base}/api/activity?category=config")
+    return [(e["text"], e["meta"]) for e in reversed(body["events"])]
+
+
+@pytest.mark.parametrize("change,name,value", [
+    ({"return_to_preferred": True}, "Go back to your first-choice account when it's free", "on"),
+    ({"keep_usage_fresh": False}, "Keep usage up to date", "off"),
+    ({"notify_rotated": True}, "Notifications → Profile rotated", "on"),
+    ({"update_mode": "manual"}, "Update behavior", "Fully manual"),
+    ({"eco_tier": "light"}, "ECO mode", "Light"),
+    ({"speech_level": "ultra"}, "Speech level", "Ultra"),
+    ({"context_1m": "prefer_200k"}, "Context window for cu code", "Prefer 200K"),
+    ({"language": "de"}, "Dashboard language", "Deutsch"),
+])
+def test_a_changed_setting_is_one_activity_line_in_the_words_of_the_page(running_server, change, name, value):
+    base, token, _ = running_server
+    for _ in range(2):   # the second time nothing changes
+        assert _request(f"{base}/api/settings", "PATCH", change, headers={"X-CSRF-Token": token})[0] == 200
+    assert _logged(base) == [(f"Setting changed: {name}", value)]
+
+
+def test_every_value_of_every_setting_can_be_logged(running_server):
+    """A name or a choice without a text would only be a line that is missing."""
+    from claude_unlimited import activity, config, i18n
+
+    base, token, _ = running_server
+    choices = {"update_mode": config.UPDATE_MODES, "eco_tier": config.ECO_TIERS, "speech_level": config.SPEECH_LEVELS,
+               "context_1m": config.CONTEXT_1M_MODES, "language": i18n.list_locales()}
+    tables = {"model_parity", "grok_model_parity", "gemini_model_parity"}
+    # only_my_user=True asks which user the connection comes from: tests/test_only_my_user.py
+    for field in set(config._SETTINGS_FIELDS) - tables - {"only_my_user"}:
+        for value in choices.get(field, (True, False)):
+            changes, lines = getattr(config.load_pool().settings, field) != value, len(_logged(base))
+            status, body = _request(f"{base}/api/settings", "PATCH", {field: value}, headers={"X-CSRF-Token": token})
+            assert (status, body["settings"][field]) == (200, value)
+            assert len(_logged(base)) - lines == changes, f"{field}: {value}"
+    config.update_settings(only_my_user=True)
+    # Read here and not over HTTP: where no lookup of the user exists (Windows), the daemon now refuses everyone.
+    last = activity.list_events()[0]
+    assert (last.text, last.meta) == ("Setting changed: Only my user account", "on")
+
+
+def test_settings_changed_together_get_a_line_each_and_a_refused_change_none(running_server):
+    base, token, _ = running_server
+    headers = {"X-CSRF-Token": token}
+    assert _request(f"{base}/api/settings", "PATCH", {"eco_tier": "light", "speech_level": "loud"}, headers)[0] == 400
+    assert _logged(base) == []
+    _request(f"{base}/api/settings", "PATCH", {"eco_tier": "light", "speech_level": "off", "update_mode": "manual"}, headers)
+    assert sorted(_logged(base)) == [("Setting changed: ECO mode", "Light"), ("Setting changed: Update behavior", "Fully manual")]
+
+
+@pytest.mark.parametrize("field,path,target,column", [
+    ("model_parity", "codex", "gpt-6.1-sol", "OpenAI/Codex model"),
+    ("grok_model_parity", "grok", "grok-9", "Grok model"),
+    ("gemini_model_parity", "gemini", "gemini-9", "Gemini model"),
+])
+def test_the_model_table_is_logged_as_the_rows_that_changed(running_server, field, path, target, column):
+    base, token, _ = running_server
+    text = f"Setting changed: Models parity → {column}"
+    rows = _request(f"{base}/api/{path}/model-map")[1]["defaults"]
+
+    def saved(table):
+        _request(f"{base}/api/settings", "PATCH", {field: table}, headers={"X-CSRF-Token": token})
+        return _logged(base)
+
+    assert saved(rows) == []   # the page's Save without an edit: what applied already
+    first, *others = rows
+    log = saved([{**first, "model": target, "effort": "low"}, *others])
+    assert log == [(text, f"{first['claude_model']} → {target} (effort low)")]
+    assert saved([*others, {**first, "model": target, "effort": "low"}])[1:] == [(text, "order of the models")]
+    assert saved(others)[2:] == [(text, f"{first['claude_model']} removed")]
+    assert saved([])[3:] == [(text, f"{first['claude_model']} → {first['model']} (effort {first['effort']})")]
+
+
+def test_the_effort_claude_is_told_shows_in_the_changed_row(running_server):
+    base, token, _ = running_server
+    row = {"claude_model": "claude-opus-5", "model": "gpt-6.1-sol", "effort": "high"}
+    for claude_effort in (None, "xhigh"):
+        _request(f"{base}/api/settings", "PATCH", {"model_parity": [{**row, "claude_effort": claude_effort}]},
+                 headers={"X-CSRF-Token": token})
+    assert _logged(base)[-1][1] == "claude-opus-5 → gpt-6.1-sol (effort high, Claude effort xhigh)"
+
+
+def test_a_model_table_damaged_by_hand_can_be_replaced(running_server):
+    """There is no reading the old rows to say which ones changed. The save counts, not the line."""
+    base, token, app_dir = running_server
+    (app_dir / "config.json").write_text(json.dumps(
+        {"profiles": [], "settings": {"model_parity": [{"claude_model": 5, "model": "gpt-5.5"}]}}))
+    rows = [{"claude_model": "claude-opus-5", "model": "gpt-6.1-sol", "effort": "low"}]
+    status, body = _request(f"{base}/api/settings", "PATCH", {"model_parity": rows}, headers={"X-CSRF-Token": token})
+    assert (status, body["settings"]["model_parity"]) == (200, rows)

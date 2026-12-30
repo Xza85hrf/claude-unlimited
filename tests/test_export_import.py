@@ -227,6 +227,15 @@ def test_apply_import_settings(env):
     assert load_pool().settings.update_mode == "manual"
 
 
+def test_an_import_logs_the_settings_it_changed(env):
+    settings = {"update_mode": "manual", "eco_tier": "off", "only_my_user": True}
+    ei.apply_import(ei.ParsedBundle(profiles=[], settings=settings, activity=None),
+                    import_profiles=False, import_settings=True)
+    # eco_tier was off already, and only_my_user is never taken from a bundle
+    lines = [(e.text, e.meta) for e in activity.list_events() if e.text.startswith("Setting changed")]
+    assert lines == [("Setting changed: Update behavior", "Fully manual")]
+
+
 def test_unsupported_bundle_version_rejected(env):
     bad = json.dumps({"bundle_version": 999, "encrypted": False, "data": {}}).encode()
     with pytest.raises(ei.ExportImportError):
