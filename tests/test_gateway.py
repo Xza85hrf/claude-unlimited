@@ -2385,6 +2385,241 @@ def test_a_400_that_only_mentions_the_word_model_is_not_a_refusal(pool_env):
     assert sent == ["qwen3-coder", "qwen3-coder"]
 
 
+# ---- a model that cannot read images ---------------------------------------
+
+_IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+# Both from Ollama 0.40.21: a model from its cloud, and a local one.
+_CLOUD_SAYS = ("messages.0.content.1.image: nemotron-3-ultra cannot read images; tell the user, and read the file "
+               "again if the session switches to a model that can (ref: e276f4b0-13f4-4982-ac8d-64a4717167bb)")
+_LOCAL_SAYS = "Multimodal data provided, but model does not support multimodal requests."
+
+
+def _json_error(message):
+    return json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": message}}).encode()
+
+
+def _is_note(block):
+    return block["type"] == "text" and "cannot read images" in block["text"]
+
+
+def _image_turn(*blocks, model="text-only"):
+    content = [{"type": "text", "text": "what is this"}, *(blocks or (_IMAGE,))]
+    return json.dumps({"model": model, "messages": [{"role": "user", "content": content}],
+                       "metadata": {"user_id": '{"device_id": "dev", "session_id": "ses"}'}}).encode()
+
+
+def _local_api(pid="a", **fields):
+    return Profile(id=pid, name="Local", **{**dict(kind="api", priority=1, automatic=True, enabled=True,
+                                                   base_url="http://127.0.0.1:11434"), **fields})
+
+
+def _no_image_server(says=_LOCAL_SAYS, then=None, closed=None):
+    """A server whose model takes no image: what it was sent, and its transport."""
+    sent = []
+
+    class Refused:
+        def close(self):
+            if closed is not None:
+                closed.append(len(sent))
+
+    def transport(req):
+        sent.append(json.loads(req.body))
+        assert int(req.headers.get("Content-Length", len(req.body))) == len(req.body)
+        if b'"image"' in req.body:
+            return UpstreamResponse(400, {}, iter([_json_error(says)]), Refused())
+        return (then or (lambda req: fake_response(200, body=b"answer")))(req)
+    return sent, transport
+
+
+@pytest.mark.parametrize("says", [_CLOUD_SAYS, _LOCAL_SAYS])
+@pytest.mark.parametrize("in_a_tool_result", [False, True])
+def test_a_turn_with_an_image_the_model_cannot_read_is_answered(pool_env, says, in_a_tool_result):
+    save_pool(Pool(profiles=[_local_api()]))
+    closed = []
+    sent, transport = _no_image_server(says, closed=closed)
+    held = {"type": "tool_result", "tool_use_id": "t1", "content": [_IMAGE]} if in_a_tool_result else _IMAGE
+    gw = Gateway(transport=transport)
+    for turn in range(1, 3):   # the image stays in the history
+        result = gw.handle("POST", "/v1/messages", {}, _image_turn(held))
+        assert (result.status, b"".join(result.body_chunks), len(sent)) == (200, b"answer", 2 * turn)
+        text, noted = sent[-1]["messages"][0]["content"]
+        assert text == {"type": "text", "text": "what is this"}
+        assert _is_note(noted["content"][0] if in_a_tool_result else noted)
+    assert closed == [2, 4]   # the refused answer's connection, once the second one is there
+
+
+def test_every_image_gets_a_note_and_nothing_else_does(pool_env):
+    save_pool(Pool(profiles=[_local_api()]))
+    sent, transport = _no_image_server()
+    by_url = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+    mark = {"type": "ephemeral"}
+    Gateway(transport=transport).handle("POST", "/v1/messages", {},
+                                        _image_turn({**_IMAGE, "cache_control": mark}, by_url, pdf))
+    first, second, document = sent[-1]["messages"][0]["content"][1:]
+    assert _is_note(first) and first["cache_control"] == mark
+    assert _is_note(second) and "cache_control" not in second
+    assert document == pdf
+
+
+def test_an_answer_that_only_talks_about_images_is_not_read_ahead(pool_env):
+    save_pool(Pool(profiles=[_local_api()]))
+    calls, read = [], []
+
+    def answer():
+        read.append(1)
+        yield b"some models cannot read images"
+
+    gw = Gateway(transport=lambda req: calls.append(req) or UpstreamResponse(200, {}, answer(), FakeConnection()))
+    result = gw.handle("POST", "/v1/messages", {}, _image_turn())
+    assert (result.status, len(calls), read) == (200, 1, [])
+
+
+@pytest.mark.parametrize("says", ["image exceeds 5 MB maximum", "messages.0.content.1.image: could not process image",
+                                  "invalid image source type: url. Only base64 images are supported."])
+def test_another_error_about_an_image_goes_to_the_client_as_it_is(pool_env, says):
+    save_pool(Pool(profiles=[_local_api()]))
+    sent, transport = _no_image_server(says)
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, _image_turn())
+    assert (result.status, b"".join(result.body_chunks), len(sent)) == (400, _json_error(says), 1)
+
+
+@pytest.mark.parametrize("body", [_image_turn({"type": "text", "text": "hi"}), b"[]", b"not json", b'{"messages": "hi"}',
+                                  b'{"messages": [1, {"content": "hi"}, {"content": ["hi"]}]}'])
+def test_a_request_without_an_image_is_not_sent_again(pool_env, body):
+    save_pool(Pool(profiles=[_local_api()]))
+    calls = []
+    gw = Gateway(transport=lambda req: calls.append(req) or fake_response(400, body=_json_error(_LOCAL_SAYS)))
+    result = gw.handle("POST", "/v1/messages", {}, body)
+    assert (result.status, b"".join(result.body_chunks), len(calls)) == (400, _json_error(_LOCAL_SAYS), 1)
+
+
+@pytest.mark.parametrize("anthropic", [dict(kind="oauth"), dict(base_url=None), dict(base_url="https://api.anthropic.com")])
+def test_nothing_is_sent_to_anthropic_a_second_time(pool_env, anthropic):
+    save_pool(Pool(profiles=[_local_api(**anthropic)]))
+    sent, transport = _no_image_server()
+    assert Gateway(transport=transport).handle("POST", "/v1/messages", {}, _image_turn()).status == 400
+    assert len(sent) == 1
+
+
+def test_the_default_model_can_be_the_one_that_reads_no_images(pool_env):
+    save_pool(Pool(profiles=[_local_api(default_model="text-only")]))
+    sent, images = _no_image_server()
+
+    def transport(req):
+        if json.loads(req.body)["model"] == "text-only":
+            return images(req)
+        sent.append(json.loads(req.body))
+        return fake_response(404, body=_json_error("model 'claude-sonnet-5-5' not found"))
+
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, _image_turn(model="claude-sonnet-5-5"))
+    assert result.status == 200
+    assert [m["model"] for m in sent] == ["claude-sonnet-5-5", "text-only", "text-only"]
+    assert _is_note(sent[-1]["messages"][0]["content"][1])
+
+
+def test_the_account_that_takes_over_still_gets_the_image(pool_env):
+    save_pool(Pool(profiles=[_local_api(), _local_api("b", kind="oauth", base_url=None, priority=2)]))
+    sent, server = _no_image_server(then=lambda req: fake_response(402))
+
+    def transport(req):
+        if "127.0.0.1" in req.url:
+            return server(req)
+        sent.append(json.loads(req.body))
+        return fake_response(200)
+
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, _image_turn())
+    assert (result.status, result.profile_id, len(sent)) == (200, "b", 3)
+    assert sent[-1]["messages"] == json.loads(_image_turn())["messages"]
+
+
+def test_the_servers_own_answer_stands_when_the_second_request_fails(pool_env):
+    def drops(req):
+        raise ConnectionResetError("gone")
+
+    save_pool(Pool(profiles=[_local_api()]))
+    sent, transport = _no_image_server(then=drops)
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, _image_turn())
+    assert (result.status, b"".join(result.body_chunks), len(sent)) == (400, _json_error(_LOCAL_SAYS), 2)
+
+
+@pytest.mark.parametrize("status,message", [(400, "second refusal"), (500, "boom")])
+def test_an_http_error_answer_to_the_second_request_is_the_one_the_client_gets(pool_env, monkeypatch, status, message):
+    closed, sent, said = [], [], []
+
+    class Connection:
+        def close(self):
+            closed.append(1)
+
+    def transport(req):
+        sent.append(json.loads(req.body))
+        if b'"image"' in req.body:
+            return UpstreamResponse(400, {}, iter([_json_error(_LOCAL_SAYS)]), Connection())
+        return UpstreamResponse(status, {}, iter([_json_error(message)]), Connection())
+
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: said.append(text))
+    save_pool(Pool(profiles=[_local_api()]))
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, _image_turn())
+    assert (result.status, b"".join(result.body_chunks), len(sent)) == (status, _json_error(message), 2)
+    assert closed == [1]   # the first answer is closed once the second one answers
+    assert any("images left out" in text for text in said)
+
+
+def test_a_token_count_with_an_image_gets_the_note_retry_too(pool_env):
+    save_pool(Pool(profiles=[_local_api()]))
+    sent, transport = _no_image_server(then=lambda req: fake_response(200, body=b'{"input_tokens": 12}'))
+    result = Gateway(transport=transport).handle("POST", "/v1/messages/count_tokens", {}, _image_turn())
+    assert (result.status, b"".join(result.body_chunks), len(sent)) == (200, b'{"input_tokens": 12}', 2)
+    assert _is_note(sent[-1]["messages"][0]["content"][1])
+
+
+def test_an_error_about_an_image_that_breaks_off_moves_on_to_the_next_account(pool_env):
+    closed = []
+
+    class Connection:
+        def close(self):
+            closed.append(1)
+
+    def half():
+        yield b'{"type":"error"'
+        raise ConnectionResetError("gone")
+
+    save_pool(Pool(profiles=[_local_api(), _local_api("b", kind="oauth", base_url=None, priority=2)]))
+    gw = Gateway(transport=lambda req: UpstreamResponse(400, {}, half(), Connection())
+                 if "127.0.0.1" in req.url else fake_response(200))
+    result = gw.handle("POST", "/v1/messages", {}, _image_turn())
+    assert (result.status, result.profile_id, closed) == (200, "b", [1])
+
+
+def test_images_left_out_are_one_activity_line_per_interval(pool_env, monkeypatch):
+    save_pool(Pool(profiles=[_local_api()]))
+    said, clock = [], [1000.0]
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: said.append((text, meta or "")))
+    monkeypatch.setattr(gateway_module, "_pin_clock", lambda: clock[0])
+    gw = Gateway(transport=_no_image_server()[1])
+    for tick, lines in ((1000.0, 1), (1100.0, 1), (1600.0, 2)):
+        clock[0] = tick
+        assert gw.handle("POST", "/v1/messages", {}, _image_turn()).status == 200
+        assert len(said) == lines
+    assert "Local" in said[0][0] and "text-only" in said[0][1]
+
+
+def test_each_profile_has_its_own_images_activity_interval(pool_env, monkeypatch):
+    save_pool(Pool(profiles=[_local_api(), Profile(id="b", name="Other", kind="api", priority=2,
+                                                    automatic=True, enabled=True,
+                                                    base_url="http://127.0.0.1:11434")]))
+    said, clock = [], [1000.0]
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: said.append((text, meta or "")))
+    monkeypatch.setattr(gateway_module, "_pin_clock", lambda: clock[0])
+    gw = Gateway(transport=_no_image_server()[1])
+    assert gw.handle("POST", "/v1/messages", {}, _image_turn()).status == 200
+    assert gw.handle("POST", "/v1/messages", {}, _image_turn(), forced_profile_id="b").status == 200
+    assert [text.split(" — ")[0] for text, _ in said] == ["Local", "Other"]
+
+
 # ---- Claude Code's per-request billing header ------------------------------
 
 _BILLING = "x-anthropic-billing-header: cc_version=2.1.0.abc; cc_entrypoint=cli; cch=5f3a1;"
