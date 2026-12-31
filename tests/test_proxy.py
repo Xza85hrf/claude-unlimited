@@ -649,6 +649,15 @@ def test_the_length_of_a_rewritten_body_is_sent_and_an_untouched_one_is_not_rebu
         assert build_upstream_request(_left_out(), "k", "POST", "/v1/messages", {}, untouched).body == untouched
 
 
+def test_a_note_keeps_the_letters_and_half_a_surrogate_pair_goes_out_as_an_escape():
+    text = '{"messages": [{"role": "user", "content": [{"type": "text", "text": "Zażółć 你好%s"}, %s]}]}'
+    for extra in ("", "\\ud83d"):
+        body = (text % (extra, json.dumps(_PDF))).encode()
+        sent = build_upstream_request(_left_out(), "k", "POST", "/v1/messages", {}, body).body
+        assert json.loads(sent)["messages"][0]["content"][0] == json.loads(body)["messages"][0]["content"][0]
+        assert b"left out" in sent and ("你好".encode() in sent) == (not extra)
+
+
 # ---- answers the provider breaks off ---------------------------------------
 
 _BEGUN = (b'event: message_start\ndata: {"type":"message_start","message":{"stop_reason":null}}\n\n'

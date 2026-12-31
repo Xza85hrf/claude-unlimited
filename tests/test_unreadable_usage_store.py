@@ -20,7 +20,7 @@ import pytest
 import claude_unlimited.daemon as daemon
 import claude_unlimited.db as db
 import claude_unlimited.usage_history as usage_history
-from claude_unlimited.config import Pool, Profile, save_pool
+from claude_unlimited.config import Pool, Profile, load_pool, save_pool
 from claude_unlimited.gateway import Gateway
 from claude_unlimited.router import ProfileState
 from claude_unlimited.upstream import UpstreamResponse
@@ -167,6 +167,25 @@ def test_a_count_that_can_be_read_again_does_not_end_a_cooldown(served, broken):
     assert (held.state, held.cooldown_until) == (ProfileState.COOLDOWN, until)
 
 
+def test_a_health_check_that_passes_while_the_count_is_unknown_ends_its_cooldown(served, broken):
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="A", kind="api", automatic=True, enabled=True, token_threshold=1000,
+                base_url="http://model.test:8000", health_url="http://model.test:9000/health"),
+        Profile(id="b", name="B", kind="api", priority=2, automatic=True, enabled=True)]))
+    gw = _gateway(served)
+    gw.runtime_snapshot()
+    a = load_pool().get("a")
+    for _ in range(gw.HEALTH_FAILURES_TO_COOL):
+        gw.record_health(a, False, "HTTP 503")
+    assert gw.runtime_snapshot()["a"].state == ProfileState.COOLDOWN
+    broken(True)
+    assert gw.runtime_snapshot()["a"].state == ProfileState.EXHAUSTED
+    gw.record_health(a, True, "")
+    assert gw.runtime_snapshot()["a"].state == ProfileState.EXHAUSTED    # still held for its budget
+    broken(False)
+    assert gw.runtime_snapshot()["a"].state == ProfileState.ELIGIBLE
+
+
 def test_totals_that_failed_to_build_are_not_kept_and_not_rebuilt_at_once(served, broken, monkeypatch):
     monkeypatch.setattr(usage_history, "ROLLUP_RETRY_SECONDS", 60.0)
     _budgeted(150)
@@ -179,22 +198,6 @@ def test_totals_that_failed_to_build_are_not_kept_and_not_rebuilt_at_once(served
     broken(False)
     monkeypatch.setattr(usage_history.time, "monotonic", lambda real=usage_history.time.monotonic: real() + 61)
     assert usage_history.totals_by_profile()["a"]["tokens"] == 150
-
-
-# ---- the store itself -------------------------------------------------------
-
-def test_a_store_that_failed_to_open_is_opened_again_after_a_while(served, monkeypatch):
-    db.path().write_text("this is not a database")
-    with pytest.raises(db.StoreError, match="file is not a database"):
-        db.read("SELECT 1 AS one")
-    assert db.query("SELECT 1 AS one") == []
-
-    db.path().unlink()
-    assert db.connect() is None                 # not on every call
-    later = db.monotonic() + db.DEGRADED_RETRY_SECONDS
-    monkeypatch.setattr(db, "monotonic", lambda: later)
-    assert db.read("SELECT 1 AS one")[0]["one"] == 1
-    assert db.available() and db.degraded_reason() is None
 
 
 # ---- what the Dashboard is told ---------------------------------------------

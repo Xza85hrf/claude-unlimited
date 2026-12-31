@@ -217,7 +217,7 @@ class UsageTee:
             yield chunk
 
     def _feed(self, chunk: bytes) -> None:
-        self._buffer += chunk.replace(b"\r\n", b"\n")
+        self._buffer = (self._buffer + chunk).replace(b"\r\n", b"\n")
         while b"\n\n" in self._buffer:
             frame, _, self._buffer = self._buffer.partition(b"\n\n")
             data = b"".join(line[5:].strip() for line in frame.split(b"\n") if line.startswith(b"data:"))

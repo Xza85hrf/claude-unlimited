@@ -213,11 +213,15 @@ def test_usage_figures_belong_to_the_chosen_period(rendered, page):
     assert "Usage could not be loaded." in seen["first_failed"]["text"]
     assert "$55.00" in seen["waiting"]["text"] and seen["waiting"]["busy"] == "true"   # still last week's: dimmed
     assert "$7.00" in seen["late"]["text"] and "999" not in seen["late"]["text"]
-    assert seen["late"]["busy"] == "false"
+    assert seen["late"]["busy"] == "false" and seen["late_failure"] == seen["late"]
     assert "$7.00" in seen["refresh_failed"]["text"]   # one failed refresh takes nothing away
     assert seen["store_unreadable"]["text"] == "The usage store cannot be read."   # that one lasts, so it is said
     assert "Usage could not be loaded." in seen["switch_failed"]["text"]
     assert "$7.00" not in seen["switch_failed"]["text"] and seen["switch_failed"]["busy"] == "false"
+
+
+def test_the_line_under_a_cost_fits_every_period(rendered):
+    assert "$7.00 estimated in this period" in rendered["periods"]["summary"]["late"]["text"]
 
 
 def test_every_grok_string_the_page_asks_for_exists_in_english():
@@ -251,4 +255,5 @@ def test_disabling_autostart_warns_and_requires_confirmation(rendered):
 
 def test_a_daemon_that_stops_before_it_answers_is_not_reported_as_a_failure(rendered):
     assert rendered["autostart"]["no_answer"] == []
+    assert rendered["autostart"]["no_answer_but_running"] == ["Couldn't change auto-start"]
     assert rendered["autostart"]["refused"] == ["Couldn't change auto-start"]

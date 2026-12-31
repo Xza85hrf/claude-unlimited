@@ -250,7 +250,7 @@
   "panel.cost.metered": "verbrauchsabhängig",
   "panel.cost.used": "verbraucht",
   "panel.cost.subscription_plan": "Abo-Plan",
-  "panel.cost.estimated": "diese Woche geschätzt",
+  "panel.cost.estimated": "in diesem Zeitraum geschätzt",
   "empty.no_usage_yet": "Noch keine Nutzung erfasst.",
   "profiles.search_placeholder": "Profile durchsuchen…",
   "profiles.filter_all": "Alle",

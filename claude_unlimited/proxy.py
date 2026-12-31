@@ -313,7 +313,12 @@ def notes_for_left_out(body: bytes) -> bytes:
                        and isinstance(name, str) and name else "Call one of the tools now.")
         choice["type"] = "auto"   # what else the choice says stays, e.g. one call at a time
         changed = True
-    return json.dumps(parsed).encode("utf-8") if changed else body
+    if not changed:
+        return body
+    try:   # not as \u escapes: the capacity guard sizes this body by its bytes
+        return json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:   # half a surrogate pair can only go out as an escape
+        return json.dumps(parsed).encode("utf-8")
 
 
 def _note_left_out(blocks) -> bool:

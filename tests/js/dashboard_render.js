@@ -392,6 +392,13 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
     late(answer('1y', 999));
     await old;
     got.late = seen();
+    let refuse;
+    responses[url('1y')] = new Promise((resolve) => { refuse = resolve; });
+    const failing = show('1y');
+    await show('1d');
+    refuse();
+    await failing;
+    got.late_failure = seen();
     delete responses[url('1d')];
     delete responses[url('1m')];
     await show('1d');
@@ -499,9 +506,13 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   run("_failure = new Error('denied')");
   await run('setAutostart(false)');
   out.autostart.refused = run('_toasts');
-  run("_toasts = []; _failure = new TypeError('Failed to fetch')");
+  run("_toasts = []; _connectionOk = true; _failure = new TypeError('Failed to fetch')");
   await run('setAutostart(false)');
   out.autostart.no_answer = run('_toasts');
+  responses['/health'] = {};   // the daemon still answers: that was a failure
+  run('_toasts = []; _connectionOk = true');
+  await run('setAutostart(false)');
+  out.autostart.no_answer_but_running = run('_toasts');
 
   // Texts that app.js puts together itself, in each language.
   sandbox.window.location.host = 'cu.test:4317';

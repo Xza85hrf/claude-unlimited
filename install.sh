@@ -164,7 +164,7 @@ echo "Next steps:"
 echo "  Add an API key from the dashboard, or add a subscription:"
 echo "    claude-unlimited add-account         # a Claude subscription"
 echo "    claude-unlimited add-codex-account   # a ChatGPT/Codex subscription"
-echo "  claude-unlimited uninstall             # stop it starting on login"
+echo "  claude-unlimited uninstall             # stop it, and no longer start it on login"
 echo
 echo "To remove everything later:"
 echo "  claude-unlimited purge"

@@ -239,7 +239,7 @@ def test_uninstall_success(monkeypatch, capsys):
     monkeypatch.setattr(daemon_installer, "uninstall", lambda: calls.append(True))
     assert cli.main(["uninstall"]) == 0
     assert calls == [True]
-    assert "Uninstalled" in capsys.readouterr().out
+    assert "Uninstalled — the background service is stopped" in capsys.readouterr().out
 
 
 def test_uninstall_failure_returns_nonzero(monkeypatch, capsys):

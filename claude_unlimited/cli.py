@@ -2251,7 +2251,7 @@ def uninstall() -> int:
     except daemon_installer.DaemonInstallerError as exc:
         print(f"Uninstall failed: {exc}", file=sys.stderr)
         return 1
-    print("Uninstalled — the daemon will no longer start automatically on login.")
+    print("Uninstalled — the background service is stopped and will no longer start automatically on login.")
     return 0
 
 

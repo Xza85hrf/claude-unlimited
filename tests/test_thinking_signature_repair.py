@@ -167,6 +167,28 @@ def test_gateway_repairs_at_most_once_and_otherwise_relays_the_400(env):
     assert b"signature" in b"".join(result.body_chunks)
 
 
+def test_the_next_account_gets_the_repaired_history_without_the_first_ones_notes(env):
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+    history = _history()
+    # Left out before the request goes to Anthropic, so the refusal counts the blocks without it.
+    history["messages"][1]["content"].insert(0, {"type": "thinking", "thinking": "hm"})
+    history["messages"][2]["content"] = [{"type": "text", "text": "read this"}, pdf]
+    save_pool(Pool(profiles=[
+        Profile(id="key", name="Key", kind="api", priority=1, automatic=True, enabled=True, note_left_out=True),
+        Profile(id="a", name="A", kind="oauth", priority=2, automatic=True, enabled=True)]))
+    sent, answers = [], [_resp(400, json.dumps(REJECTION).encode()), _resp(402), _resp(200)]
+
+    def transport(req):
+        sent.append(json.loads(req.body)["messages"])
+        return answers[len(sent) - 1]
+
+    result = Gateway(transport=transport).handle("POST", "/v1/messages", {}, json.dumps(history).encode())
+    assert (result.status, result.profile_id, len(sent)) == (200, "a", 3)
+    assert all("A PDF document was left out" in m[2]["content"][1]["text"] for m in sent[:2])
+    history["messages"][1]["content"] = [{"type": "text", "text": "first answer"}]
+    assert sent[2] == history["messages"]
+
+
 # ---- thinking nobody signed ------------------------------------------------
 
 def _unsigned_tool_loop():

@@ -60,7 +60,7 @@ The installer registers it as a login service, starts it, and opens the
 dashboard at **http://127.0.0.1:4317/**. Nothing else is needed to get it
 running.
 
-To stop it starting on login: `claude-unlimited uninstall`.
+To stop it, and no longer start it on login: `claude-unlimited uninstall`.
 
 ## STOP — the part you cannot do
 
@@ -116,6 +116,7 @@ pool.
 python3 -m pip install -e ".[dev]"
 python3 -m pytest tests/
 node --check claude_unlimited/static/app.js
+node --check claude_unlimited/static/theme.js
 ```
 
 Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first. The rules that most often

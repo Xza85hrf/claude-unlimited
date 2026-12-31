@@ -1019,7 +1019,8 @@ class Gateway:
         # again (see _note_capacity_back).
         self._exhaustion_announced = False
         # Profile id -> why it was last made unavailable: "overloaded" (an
-        # upstream 503/529), "network" or "rate_limited". Decides the no-eligible
+        # upstream 503/529), "error" (another 5xx), "network", "rate_limited" or
+        # "credential" (the stored one could not be read). Decides the no-eligible
         # error type.
         self._unavailable_cause: dict[str, str] = {}
         # Requests genuinely in flight right now: token -> (profile id,
@@ -1787,8 +1788,6 @@ class Gateway:
                 slot, refused = self._acquire_slot(profile, is_subagent, slot_deadline,
                                                    pinned=forced_profile_id is not None,
                                                    client_gone=client_gone)
-                # The wait can last minutes, and cooldowns are counted from `now`.
-                now = datetime.now(timezone.utc)
                 if refused == "client_gone":
                     # Nobody is left to read an answer: send nothing upstream.
                     return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
@@ -1914,7 +1913,7 @@ class Gateway:
                 continue
 
             attempt.connection = resp.connection
-            now = datetime.now(timezone.utc)   # a Retry-After date counts from the answer
+            now = datetime.now(timezone.utc)
             observation = classify(resp.status, filter_response_headers(resp.headers), now)
             self._touch_slot(slot)
 
@@ -1941,11 +1940,11 @@ class Gateway:
                         self._observe_network_failure(profile.id)
                     if forced_profile_id is not None:
                         activity.record("error", f"{profile.name} — could not reach upstream",
-                                        meta="pinned profile, error body disconnected")
+                                        meta=f"{_connection_failure(exc)}; pinned profile, not rotating")
                         return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
                                              error="upstream_unreachable")
                     activity.record("error", f"{profile.name} — could not reach upstream",
-                                    meta="error body disconnected, rotating to next eligible profile")
+                                    meta=f"{_connection_failure(exc)}, rotating to next eligible profile")
                     continue
                 repaired_req = retry_without_rejected_thinking(upstream_req, resp.status, signature_error)
                 if repaired_req is not None:
@@ -1960,17 +1959,25 @@ class Gateway:
                         resp.connection.close()
                         resp = repaired_resp
                         attempt.connection = resp.connection
+                        now = datetime.now(timezone.utc)
                         # Carry only repaired history, not the first profile's
                         # injected account UUID/effort. Subsequent profiles
                         # rebuild their own request metadata and auth headers.
-                        repaired_history = json.loads(repaired_req.body)["messages"]
+                        # Its notes (note_left_out) are its own too, so the
+                        # history comes from the same request without them.
+                        carried_req = repaired_req
+                        if profile.note_left_out:
+                            carried_req = retry_without_rejected_thinking(
+                                build_upstream_request(replace(profile, note_left_out=False), credential,
+                                                       method, path, headers, eco_body),
+                                400, signature_error)
+                        repaired_history = json.loads(carried_req.body)["messages"]
                         canonical_body = json.loads(eco_body)
                         canonical_body["messages"] = repaired_history
                         eco_body = json.dumps(canonical_body).encode("utf-8")
                         attempt_body = json.loads(send_body)
                         attempt_body["messages"] = repaired_history
                         send_body = json.dumps(attempt_body).encode("utf-8")
-                        now = datetime.now(timezone.utc)
                         observation = classify(resp.status, filter_response_headers(resp.headers), now)
                         activity.record("session", "Retried rejected historical thinking signature",
                                         meta="one request-only repair; active tool turn preserved")
@@ -1990,11 +1997,11 @@ class Gateway:
                         self._observe_network_failure(profile.id)
                     if forced_profile_id is not None:
                         activity.record("error", f"{profile.name} — could not reach upstream",
-                                        meta="pinned profile, error body disconnected")
+                                        meta=f"{_connection_failure(exc)}; pinned profile, not rotating")
                         return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
                                              error="upstream_unreachable")
                     activity.record("error", f"{profile.name} — could not reach upstream",
-                                    meta="error body disconnected, rotating to next eligible profile")
+                                    meta=f"{_connection_failure(exc)}, rotating to next eligible profile")
                     continue
                 if _SPEND_LIMIT_MARKER in error_body.lower():
                     observation = BudgetUnavailable()
@@ -2402,7 +2409,7 @@ class Gateway:
 
         codex_headers = _filter_openai_headers(result.headers)
         known_rt = self._runtime.get(profile.id)
-        now = datetime.now(timezone.utc)   # a Retry-After date counts from the answer
+        now = datetime.now(timezone.utc)
         observation = backend.classify(
             result.status, codex_headers, now, error_text=result.error_text,
             period_end=known_rt.resets_at if known_rt is not None else None)
@@ -2423,6 +2430,8 @@ class Gateway:
                 observation, moves_on = self._after_refusal(
                     profile, observation, result.status, attempted, fit)
             self._observe(profile.id, observation)
+            if isinstance(observation, ProviderUnavailable):
+                self._unavailable_cause[profile.id] = "overloaded" if result.status in (503, 529) else "error"
         self._maybe_request_usage_recheck(profile.id, observation)
         new_rt = self._runtime.get(profile.id)
         self._persist()
@@ -2460,8 +2469,6 @@ class Gateway:
                 return None
 
         if moves_on:
-            with self._lock:
-                self._mark_profile_idle(profile.id)
             activity.record("rotation", f"{profile.name} answered {result.status}",
                              meta="rotating to next eligible profile")
             return None
@@ -4521,8 +4528,9 @@ class Gateway:
         its own since. Caller holds self._lock."""
         until = self._health_cooled.pop(profile_id, None)
         rt = self._runtime.get(profile_id)
-        if until is not None and rt is not None and rt.state == ProfileState.COOLDOWN and rt.cooldown_until == until:
-            self._runtime[profile_id] = replace(rt, state=ProfileState.ELIGIBLE, cooldown_until=None)
+        if until is not None and rt is not None and rt.cooldown_until == until:
+            state = ProfileState.ELIGIBLE if rt.state == ProfileState.COOLDOWN else rt.state
+            self._runtime[profile_id] = replace(rt, state=state, cooldown_until=None)
 
     def serving_now_ids(self) -> set[str]:
         """Profile ids with a request literally open right now.
@@ -4776,7 +4784,8 @@ class Gateway:
             elif rt.state == ProfileState.COOLDOWN:
                 why, until = "cooling down", rt.cooldown_until
                 why += {"overloaded": " after an overload", "network": " after a network error",
-                        "rate_limited": " after a rate limit"}.get(self._unavailable_cause.get(rt.profile_id), "")
+                        "rate_limited": " after a rate limit", "error": " after a server error",
+                        "credential": ", its stored credential could not be read"}.get(self._unavailable_cause.get(rt.profile_id), "")
             elif rt.state in (ProfileState.EXHAUSTED, ProfileState.DRAINING):
                 why, until = "out of quota", quota_back_at(rt)
                 if rt.state == ProfileState.DRAINING:
@@ -4849,5 +4858,7 @@ class Gateway:
         self._runtime = {rt.profile_id: rt for rt in updated.profiles}
         if isinstance(observation, ShortRateLimit):
             self._unavailable_cause[profile_id] = "rate_limited"
+        elif isinstance(observation, ProviderUnavailable):
+            self._unavailable_cause.pop(profile_id, None)   # of an earlier cooldown; the caller names this one
         if isinstance(observation, UsageSnapshot):
             self._usage_observed_at[profile_id] = time.time()

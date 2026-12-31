@@ -849,19 +849,24 @@ def test_activity_names_why_a_connection_failed(pool_env, activity_lines, monkey
     assert "secret" not in str(activity_lines)   # an error's own text can hold a proxy password
 
 
-def test_an_error_body_cut_off_names_the_cause(pool_env, activity_lines):
-    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="api", automatic=True, enabled=True,
-                                     default_model="fallback")]))
+# A refused model, a rejected thinking signature and a spend limit: each is told by the error answer.
+@pytest.mark.parametrize("kind, status", [("api", 404), ("oauth", 400), ("oauth", 429)])
+@pytest.mark.parametrize("pinned, then", [(None, ", rotating to next eligible profile"),
+                                          ("a", "; pinned profile, not rotating")])
+def test_an_error_body_cut_off_names_the_cause(pool_env, activity_lines, kind, status, pinned, then):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind=kind, automatic=True, enabled=True,
+                                     default_model="fallback" if kind == "api" else None)]))
 
     def cut_off():
         raise http.client.IncompleteRead(b"")
         yield
 
-    gw = Gateway(transport=lambda req: UpstreamResponse(status=404, headers={}, body_chunks=cut_off(),
+    gw = Gateway(transport=lambda req: UpstreamResponse(status=status, headers={}, body_chunks=cut_off(),
                                                         connection=FakeConnection()))
-    gw.handle("POST", "/v1/messages", {}, b"{}")
-    assert ("A — could not reach upstream",
-            "connection dropped, rotating to next eligible profile") in activity_lines
+    gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id=pinned)
+    assert (("A — could not reach upstream", f"connection dropped{then}") if kind == "api" else
+            ("A — could not reach Anthropic", "connection dropped; answer passed on to the client, "
+                                              "which retries; the account stays in rotation")) in activity_lines
 
 
 def test_oversized_body_fails_fast_instead_of_looping_every_profile(pool_env):
@@ -2029,9 +2034,21 @@ def test_a_credential_that_cannot_be_read_is_not_called_a_network_error(pool_env
         "POST", "/v1/messages", {}, b"{}", forced_profile_id=pinned)
     assert (result.status, result.error) == (503, "credential_unreadable")
     assert "stored credential" in result.error_detail
+    if not pinned:
+        assert "A: cooling down, its stored credential could not be read." in result.error_detail
     assert activity_lines[0] == ("A — could not read its stored credential",
                                  "pinned profile, not rotating" if pinned else "rotating to next eligible profile")
     assert "secret path" not in str(activity_lines) + result.error_detail
+
+
+@pytest.mark.parametrize("later", [ShortRateLimit(retry_after_seconds=300), ProviderUnavailable(retry_after_seconds=300)])
+def test_a_credential_that_was_read_again_is_not_blamed_for_a_later_cooldown(pool_env, later):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
+    gw = Gateway(transport=lambda req: pytest.fail("nothing can serve"))
+    gw.runtime_snapshot()
+    gw._observe_network_failure("a", cause="credential")
+    gw._observe("a", later)
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").error == "no_eligible_profile"
 
 
 # --- a codex account must be able to self-heal, exactly like an oauth one ---
@@ -2484,6 +2501,18 @@ def test_a_request_that_failed_everywhere_says_why(pool_env, activity_lines, mon
     assert 0 < int(result.headers["retry-after"]) <= 600
     assert all(f"P{i}: out of quota" in result.error_detail for i in range(4))
     assert "P3: " in activity_lines[-1][1]
+
+
+def test_a_server_error_is_named_as_the_reason(pool_env, activity_lines, monkeypatch, slept):
+    monkeypatch.setattr(gateway_module, "secret_store", FakeSecretStore({"1": "tok", "2": "tok"}))
+    save_pool(Pool(profiles=[
+        Profile(id="1", name="Broken", kind="api", base_url="http://one.invalid", automatic=True, enabled=True),
+        Profile(id="2", name="Login", kind="api", base_url="http://two.invalid", automatic=True, enabled=True),
+    ]))
+    gw = Gateway(transport=lambda req: fake_response(500 if "one.invalid" in req.url else 401))
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert "Broken: cooling down after a server error; Login: needs re-authentication." in result.error_detail
 
 
 def test_a_pinned_account_that_cannot_serve_is_named_in_activity(pool_env, activity_lines):
@@ -3529,6 +3558,21 @@ def test_a_pdf_the_switch_leaves_out_does_not_count_against_the_window(pool_env)
     assert (result.status, len(sent)) == (200, 1)
     assert b'"document"' not in sent[0].body and b"A PDF document was left out" in sent[0].body
     assert len(sent[0].body) < 1000
+
+
+def test_letters_outside_ascii_do_not_count_as_escapes_once_a_note_is_in(pool_env):
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+    content = [{"type": "text", "text": "Привет, как дела у сервера? " * 4000}, pdf]
+    body = json.dumps({"model": "m", "max_tokens": 16384, "messages": [{"role": "user", "content": content}]},
+                      ensure_ascii=False).encode()
+    save_pool(Pool(profiles=[Profile(id="a", name="Local", kind="api", priority=1, automatic=True, enabled=True,
+                                     base_url="http://127.0.0.1:11434", context_window=131072,
+                                     max_output_tokens=16384, note_left_out=True)]))
+    sent = []
+    result = Gateway(transport=lambda req: sent.append(req.body) or fake_response(200)).handle(
+        "POST", "/v1/messages", {}, body)
+    assert (result.status, len(sent)) == (200, 1)
+    assert b"A PDF document was left out" in sent[0] and len(sent[0]) < len(body) + 200
 
 
 def test_the_prompt_too_long_size_is_the_body_the_noted_account_gets(pool_env):

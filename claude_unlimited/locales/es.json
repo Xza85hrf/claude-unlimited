@@ -250,7 +250,7 @@
   "panel.cost.metered": "medido",
   "panel.cost.used": "usado",
   "panel.cost.subscription_plan": "Plan de suscripción",
-  "panel.cost.estimated": "estimado esta semana",
+  "panel.cost.estimated": "estimado en este periodo",
   "empty.no_usage_yet": "Aún no se ha registrado uso.",
   "profiles.search_placeholder": "Buscar perfiles…",
   "profiles.filter_all": "Todos",

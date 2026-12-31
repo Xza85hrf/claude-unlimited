@@ -157,6 +157,15 @@ def test_usage_is_recorded_from_an_answer_cut_at_its_limit(env, monkeypatch):
     assert (last.input_tokens, last.cache_read_input_tokens, last.output_tokens) == (60, 40, 7)
 
 
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+def test_usage_is_read_from_a_stream_with_crlf(chunk_size):
+    body = COMPLETED.replace(b"\n", b"\r\n")
+    chunks = [body[i:i + chunk_size] for i in range(0, len(body), chunk_size)]
+    tee = codex_cli.UsageTee()
+    assert list(tee.wrap(iter(chunks))) == chunks
+    assert tee.model == "gpt-5.5" and tee.usage["output_tokens"] == 7
+
+
 def test_an_exhausted_account_is_absorbed_and_the_request_moves(env, monkeypatch):
     """codex never retries a 429 — the daemon has to, on the next account."""
     _pool()

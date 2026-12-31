@@ -1,11 +1,13 @@
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import claude_unlimited.gateway as gateway_module
 from claude_unlimited.config import Pool, Profile, Settings, load_pool, save_pool
 from claude_unlimited.gateway import Gateway
+from claude_unlimited.grok_observation import FALLBACK_EXHAUSTED_SECONDS
+from claude_unlimited.observation import ProviderUnavailable, ShortRateLimit
 from claude_unlimited.openai_bridge import OpenAIBridgeError, OpenAIBridgeResult
 from claude_unlimited.router import ProfileState
 
@@ -83,6 +85,43 @@ def test_rotating_onto_a_codex_profile_announces_it_and_answers(pool_env, monkey
     assert gw._current_profile_id == "c"
     assert len(announced) == 1 and announced[0][:2] == ("a", "c")
     assert isinstance(announced[0][2], str) and announced[0][2]
+
+
+@pytest.mark.parametrize("status, error, why", [
+    (503, "upstream_overloaded", "C: cooling down after an overload."),
+    (500, "no_eligible_profile", "C: cooling down after a server error."),
+    (None, "upstream_unreachable", "C: cooling down after a network error."),
+])
+def test_a_refusal_names_the_latest_cooldown_and_not_an_earlier_rate_limit(pool_env, monkeypatch, status, error, why):
+    save_pool(Pool(profiles=[_codex_profile()]))
+    monkeypatch.setattr(gateway_module, "COOLDOWN_WAIT_SECONDS", 0)
+
+    def fake_run(*args, **kwargs):
+        if status is None:
+            raise OpenAIBridgeError("no answer")
+        return OpenAIBridgeResult(status=status, headers={}, body_chunks=iter([b"{}"]))
+
+    monkeypatch.setattr(gateway_module.openai_bridge, "run", fake_run)
+    gw = Gateway(transport=lambda req: pytest.fail("no transport expected"))
+    gw.runtime_snapshot()
+    # A rate limit that is over by now.
+    gw._observe("c", ShortRateLimit(retry_after_seconds=1), datetime.now(timezone.utc) - timedelta(minutes=1))
+    gw.handle("POST", "/v1/messages", {}, b"{}")
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert (result.status, result.error) == (503, error)
+    assert why in result.error_detail
+
+
+def test_a_failure_no_caller_names_does_not_keep_an_earlier_reason(pool_env):
+    # The codex and grok CLI paths cool an account down without naming why.
+    save_pool(Pool(profiles=[_codex_profile()]))
+    gw = Gateway(transport=lambda req: pytest.fail("no transport expected"))
+    gw.runtime_snapshot()
+    now = datetime.now(timezone.utc)
+    gw._observe("c", ShortRateLimit(retry_after_seconds=1), now - timedelta(minutes=1))
+    gw._observe("c", ProviderUnavailable(retry_after_seconds=300), now)
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert "C: cooling down. C is back first" in result.error_detail
 
 
 def test_success_response_never_leaks_raw_openai_headers_to_the_client(pool_env, monkeypatch):
@@ -311,6 +350,21 @@ def test_a_codex_cooldown_runs_from_the_failure_not_from_the_request(pool_env, m
     gw = Gateway()
     gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="c")
     assert gw._runtime["c"].cooldown_until > gateway_clock.now
+
+
+def test_a_spent_grok_account_without_a_reset_rests_from_the_answer(pool_env, monkeypatch, gateway_clock):
+    save_pool(Pool(profiles=[_codex_profile(kind="grok", auth_mode="grok_subscription")]))
+
+    def fake_run(*args, **kwargs):
+        gateway_clock.now += timedelta(seconds=300)
+        return OpenAIBridgeResult(status=429, headers={}, body_chunks=iter([b"spent"]),
+                                  error_text="usage_limit_reached")
+
+    monkeypatch.setattr(gateway_module.openai_bridge, "run", fake_run)
+    gw = Gateway()
+    gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="c")
+    assert gw._runtime["c"].state == ProfileState.EXHAUSTED
+    assert gw._runtime["c"].resets_at == gateway_clock.now + timedelta(seconds=FALLBACK_EXHAUSTED_SECONDS)
 
 
 def test_openai_bridge_connection_failure_rotates_to_next_profile(pool_env, monkeypatch):

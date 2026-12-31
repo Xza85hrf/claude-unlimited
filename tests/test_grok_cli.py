@@ -574,3 +574,16 @@ def test_a_cooldown_runs_from_the_failure_not_from_the_request(env, monkeypatch,
     result = gw.handle_grok_cli(*_request())
     assert (result.status, result.profile_id) == (200, "b")   # b's own cooldown ended while a hung
     assert gw._runtime["a"].cooldown_until > gateway_clock.now
+
+
+def test_a_spent_account_without_a_reset_rests_from_the_answer(env, monkeypatch, gateway_clock):
+    _pool()
+
+    def fake_send(*args, **kwargs):
+        gateway_clock.now += timedelta(seconds=300)
+        return 429, {}, FakeResp(b"usage_limit_reached"), FakeConn()
+
+    monkeypatch.setattr(grok_cli, "send", fake_send)
+    gw = Gateway()
+    gw.handle_grok_cli(*_request(), forced_profile_id="a")
+    assert gw._runtime["a"].resets_at == gateway_clock.now + timedelta(hours=1)

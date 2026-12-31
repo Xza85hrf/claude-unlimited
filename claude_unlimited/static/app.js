@@ -3787,7 +3787,7 @@ async function setAutostart(installing) {
       // The service this stops is the daemon that would answer. No answer is
       // what success looks like, so let the connection banner tell it.
       await checkConnection();
-      return;
+      if (!_connectionOk) return;
     }
     showToast('error', t('toast.autostart_failed'), e.message);
   }

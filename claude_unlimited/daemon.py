@@ -272,7 +272,7 @@ def _memory_mb() -> Optional[float]:
 
     try:
         if platform.system() == "Darwin":
-            # UNVERIFIED on a real Mac. No /proc there.
+            # No /proc there.
             rss_kb = subprocess.run(["ps", "-o", "rss=", "-p", str(os.getpid())],
                                     capture_output=True, text=True, timeout=2).stdout
         else:
