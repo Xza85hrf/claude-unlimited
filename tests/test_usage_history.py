@@ -796,11 +796,53 @@ def test_aggregated_rows_keep_their_hour_off_utc(env, off_utc, offset):
     """Given the 'utc' modifier, SQLite 3.46.0 to 3.50.x reads a "+00:00" time
     as local time, which filed every request hours away from when it ran.
     Other SQLite versions pass with the modifier too."""
-    ts = datetime.now(timezone(timedelta(hours=offset))).replace(second=30, microsecond=0)
+    ts = datetime(2025, 1, 1, 12, 0, 30, tzinfo=timezone(timedelta(hours=offset)))
     db.execute("INSERT INTO usage_event (ts, profile_id, model, input_tokens, output_tokens)"
                " VALUES (?, ?, ?, ?, ?)", (ts.isoformat(), "prof-a", "claude-sonnet-5", 10, 1))
     [row] = usage_history.aggregated_since("all")
     assert datetime.fromisoformat(row.timestamp) == ts.replace(second=0)
+
+
+@pytest.mark.parametrize(("range_key", "offsets", "rows"), [
+    ("1h", (-4, -5), 2),
+    ("1d", (-4, -5), 7),
+    ("1w", (-4, -5), 4),
+    ("all", (-4, -5), 4),
+    ("all", (5.5, 5.5), 9),
+    ("all", (5.5, 5), 9),
+])
+def test_long_ranges_fold_by_hour_without_moving_usage(env, monkeypatch, range_key, offsets, rows):
+    change = datetime(2025, 11, 2, 6, tzinfo=timezone.utc)
+    now = change + timedelta(hours=1, minutes=25)
+
+    def local(stamp):
+        instant = datetime.fromisoformat(stamp)
+        return instant.astimezone(timezone(timedelta(hours=offsets[instant >= change])))
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return local(now.isoformat()) if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(usage_history, "_local", local)
+    monkeypatch.setattr(usage_history, "datetime", FixedClock)
+    # Straddle local midnight at +05:30 and hit both instances of the repeated hour.
+    stamps = [change + timedelta(minutes=m) for m in (-700, -680, -50, -10, 10, 40, 50)]
+    cutoff = now - timedelta(weeks=1)
+    stamps += [cutoff - timedelta(minutes=1), cutoff + timedelta(minutes=1)]
+    for i, stamp in enumerate(stamps, 1):
+        db.execute("INSERT INTO usage_event (ts, profile_id, input_tokens, output_tokens, cost_usd)"
+                   " VALUES (?, ?, ?, ?, ?)", (stamp.isoformat(), "p", i, 1, i / 1024))
+
+    raw = usage_history.events_since(range_key)
+    folded = usage_history.aggregated_since(range_key)
+    assert len(folded) == rows
+    assert usage_history.totals(folded) == usage_history.totals(raw)
+    assert usage_history.hourly_histogram(folded) == usage_history.hourly_histogram(raw)
+    days = usage_history.daily_totals(raw, days=8)
+    assert usage_history.daily_totals(folded, days=8) == days
+    assert usage_history.series_by_kind(folded, days, {"p": "kind"}) == usage_history.series_by_kind(
+        raw, days, {"p": "kind"})
 
 
 def test_aggregated_since_holds_the_range_boundary_exactly(env):

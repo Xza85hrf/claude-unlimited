@@ -13,6 +13,7 @@ from email.utils import format_datetime
 import pytest
 
 import claude_unlimited.gateway as gateway_module
+from claude_unlimited import upstream
 from claude_unlimited.config import Pool, Profile, save_pool
 from claude_unlimited.gateway import Gateway
 from claude_unlimited.observation import AuthInvalid, ModelWindow, ProviderUnavailable, ShortRateLimit, UsageSnapshot
@@ -867,6 +868,50 @@ def test_an_error_body_cut_off_names_the_cause(pool_env, activity_lines, kind, s
     assert (("A — could not reach upstream", f"connection dropped{then}") if kind == "api" else
             ("A — could not reach Anthropic", "connection dropped; answer passed on to the client, "
                                               "which retries; the account stays in rotation")) in activity_lines
+
+
+@pytest.mark.parametrize("fields", [
+    {"kind": "api", "base_url": "http://box..lan:8000"},
+    {"kind": "api", "base_url": "http://box.lan:80800"},
+    {"kind": "api", "base_url": "http://[::1:8000"},
+    {"kind": "gemini", "auth_mode": "api_key", "base_url": "https://box..lan/v1"},
+])
+def test_a_base_url_no_connection_can_be_opened_to_rotates(pool_env, monkeypatch, fields):
+    """Refused when it is saved, but the config file can hold one."""
+    logged = []
+    monkeypatch.setattr("claude_unlimited.gateway.activity.record",
+                        lambda category, text, meta=None: logged.append((text, meta)))
+    save_pool(Pool(profiles=[
+        Profile(id="a", name="Local", priority=1, automatic=True, enabled=True, **fields),
+        Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
+    ]))
+
+    def transport(req):
+        return fake_response(200) if "tok-b" in req.headers.get("Authorization", "") else upstream.send(req)
+
+    gw = Gateway(transport=transport)
+    result = gw.handle("POST", "/v1/messages", {}, b"{}")
+    assert (result.status, result.profile_id) == (200, "b")
+    assert gw.runtime_snapshot()["a"].state == ProfileState.COOLDOWN
+    text, why = logged[0]
+    assert text == "Local — could not reach upstream" and "Check it for a typing error" in why
+    pinned = gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="a")
+    assert (pinned.status, pinned.error) == (503, "upstream_unreachable")
+
+
+@pytest.mark.parametrize("space, status", [(" ", 200), ("\u00a0", 503)])   # urlsplit keeps a no-break space
+def test_a_leading_space_in_the_base_url_still_serves(pool_env, space, status):
+    save_pool(Pool(profiles=[Profile(id="a", name="Local", kind="api", automatic=True, enabled=True,
+                                     base_url=space + "http://box.lan:8000")]))
+    gw = Gateway(transport=lambda req: fake_response(200))
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").status == status
+
+
+def test_a_leftover_base_url_does_not_stop_a_subscription(pool_env):
+    save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True,
+                                     base_url="http://box..lan:8000")]))
+    gw = Gateway(transport=lambda req: fake_response(200))
+    assert gw.handle("POST", "/v1/messages", {}, b"{}").status == 200
 
 
 def test_oversized_body_fails_fast_instead_of_looping_every_profile(pool_env):

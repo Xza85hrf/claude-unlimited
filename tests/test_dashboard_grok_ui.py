@@ -177,6 +177,17 @@ def test_the_profile_sort_list_follows_the_language(rendered):
         "en": {"list": ["Priority", "Name", "Usage"], "closed": "Usage"}}
 
 
+def test_statistics_follows_the_language(rendered):
+    assert rendered["stats_same_language"] == ""   # the same figures are not drawn again, the chart keeps its pointer
+    assert rendered["stats_other_language"].startswith("Gasto total $1.00")
+
+
+def test_the_activity_filters_follow_the_language(rendered):
+    # Only setLanguage draws them the second time.
+    assert rendered["activity_filters"] == {"en": "All Rotation Session Config Error",
+                                            "es": "Todo Rotación Sesión Configuración Error"}
+
+
 def test_adding_a_row_seeds_its_grok_pair_and_save_and_reset_write_both_settings(rendered):
     assert rendered["map_after_add"][-1] == {"claude_model": "claude-fable-5-5", "model": "grok-y", "effort": "medium"}
     [saved] = rendered["map_save"]

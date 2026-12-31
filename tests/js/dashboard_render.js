@@ -367,8 +367,28 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   responses[statsUrl] = { totals: unknown, by_model: [unknown] };
   await run('delete _lastLiveHtml.statsBody; loadStats()');
   out.stats_unpriced = text(run('_lastLiveHtml.statsBody'));
-  // Two periods chosen quickly, the first one's answer last; then reads that fail.
   run(`setLiveHtml = (el, html) => { if (el) _lastLiveHtml[el.id] = html; }`);
+  // Statistics stays open while its figures stay the same: poll ticks before and after another language is chosen.
+  const { querySelector } = document;
+  document.querySelector = () => null;   // no dialog is open
+  sandbox.loadStatus = async () => {};
+  responses[statsUrl] = { totals: mixed, by_model: [mixed] };
+  await run('loadStats()');
+  run(`_currentView = 'stats'; _statsPlot = { destroy() {} }`);   // the chart library is not loaded here
+  const nextTick = async () => {
+    run('delete _lastLiveHtml.statsBody');
+    await run('pollLiveUpdate()');
+    return text(run(`_lastLiveHtml.statsBody || ''`));
+  };
+  out.stats_same_language = await nextTick();
+  run('renderActivityFilters()');
+  out.activity_filters = { en: text(els.activityFilters.innerHTML) };
+  await run(`setLanguage('es', { persist: false })`);
+  out.activity_filters.es = text(els.activityFilters.innerHTML);
+  out.stats_other_language = await nextTick();
+  await run(`setLanguage('en', { persist: false })`);
+  document.querySelector = querySelector;
+  // Two periods chosen quickly, the first one's answer last; then reads that fail.
   out.periods = {};
   for (const [page, load, range, body] of [
     ['stats', 'loadStats', '_statsRange', 'statsBody'], ['summary', 'loadUsageSummary', '_usageRange', 'costRow']]) {
@@ -519,10 +539,22 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   sandbox.loadProfiles = sandbox.loadProfilesTable = async () => {};
   const ago = (seconds) => run(`formatPastRelative('${new Date(Date.now() - seconds * 1000).toISOString()}')`);
   out.texts = {};
+  document.getElementById('context1mVerdict').replaceChildren = function (...lines) { this.textContent = lines.map((line) => line.textContent).join(' '); };
   for (const code of ['en', 'de', 'es', 'ro']) {
     responses = { [`/api/locales/${code}`]: { strings: JSON.parse(fs.readFileSync(path.join(root, 'locales', `${code}.json`), 'utf8')) } };
     await run(`setLanguage('${code}', { persist: false })`);
     const said = out.texts[code] = { times: [300, 3 * 3600, 2 * 86400, 15 * 86400, 40 * 86400, 400 * 86400].map(ago) };
+    // Chosen while Settings is open: the line of the language before is on screen.
+    said.daemon_kept = document.getElementById('daemonStatusSub').textContent;
+    said.context1m_kept = document.getElementById('context1mVerdict').textContent;
+    run("renderContext1mVerdict({ enabled: false, reason: 'user_forced_200k' })");
+    said.context1m = els.context1mVerdict.textContent;
+    run('_lastStatus = { uptime_seconds: 3 * 3600 }');
+    for (const running of [true, false]) {
+      responses['/api/service'] = { installed: true, running };
+      await run('loadDaemonServiceStatus()');
+      said[running ? 'daemon' : 'daemon_stopped'] = els.daemonStatusSub.textContent;
+    }
     await run('checkConnection()');   // /health is not among the answers
     said.banner = els.connectionBannerSub.textContent;
     responses['/api/import-claude-code'] = { account: { email: 'a@example.com', org_name: 'Org $&' }, profile: { name: 'A' } };

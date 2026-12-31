@@ -75,8 +75,8 @@ class UsageEvent:
     session_id: Optional[str] = None
     # How many stored requests this row stands for. Always 1 for a real
     # event; more only for a row the store pre-aggregated (see
-    # aggregated_since), where several requests that share a minute and every
-    # field a chart groups by are summed into one. Every helper below that
+    # aggregated_since), where requests sharing a time bucket and every field
+    # a chart groups by are summed into one. Every helper below that
     # counts requests counts THIS, so a chart drawn from aggregated rows
     # reports the same numbers as one drawn from the events themselves.
     merged_requests: int = 1
@@ -414,13 +414,14 @@ def events_in_last_days(days: int) -> list[UsageEvent]:
 # folded together. They are exactly the fields the reporting helpers group by,
 # plus the two "is it set at all" flags two of them branch on — fold rows that
 # differ in any of these and a breakdown would move numbers into the wrong
-# bucket. The minute is what bounds the time error: every bucket edge the
-# helpers use (hour, local day, month) falls on a minute boundary.
+# bucket. `bucket_ts` is the minute, or the hour for a long range: every bucket
+# edge the helpers use (hour, local day, month) falls on a minute boundary, and
+# on an hour boundary where local time is whole hours from UTC.
 #
 # No 'utc' modifier: `ts` carries its own offset, so strftime already reads it
 # as UTC. SQLite 3.46.0 to 3.50.x would take a "+00:00" time for local time
 # and shift it a second time.
-_AGGREGATE_KEY = """strftime('%Y-%m-%dT%H:%M:00+00:00', ts),
+_AGGREGATE_KEY = """bucket_ts,
                     profile_id, project_id, model, requested_model,
                     eco_mode, speech_mode,
                     (cost_usd IS NULL), (COALESCE(eco_bytes_saved, 0) = 0)"""
@@ -431,14 +432,20 @@ _AGGREGATE_KEY = """strftime('%Y-%m-%dT%H:%M:00+00:00', ts),
 _PROMPT_TOKENS = "NULLIF(input_tokens + cache_creation_input_tokens + cache_read_input_tokens, 0)"
 
 
-def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None) -> list[UsageEvent]:
+def _whole_hours_from_utc(stamp: str) -> bool:
+    return not _local(stamp).utcoffset() % timedelta(hours=1)
+
+
+def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None,
+                     *, hourly: bool = False) -> list[UsageEvent]:
     """`cutoff_iso` narrows using the index on `ts` (text compare, hence the
     margin its callers add); `exact_cutoff_iso` then decides membership on
     real timestamps, inside SQL, BEFORE the fold. Filtering after the fold
-    would judge a whole minute by its rounded edge."""
+    would judge a whole bucket by its rounded edge."""
     exact = " AND datetime(ts) >= datetime(?)" if exact_cutoff_iso else ""
     params = (cutoff_iso, exact_cutoff_iso) if exact_cutoff_iso else (cutoff_iso,)
-    return [
+    minute = "00" if hourly else "%M"
+    folded = [
         UsageEvent(
             timestamp=r["bucket_ts"], profile_id=r["profile_id"], project_id=r["project_id"],
             model=r["model"], requested_model=r["requested_model"],
@@ -454,7 +461,7 @@ def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None) ->
             merged_requests=int(r["merged_requests"]),
         )
         for r in db.read(
-            f"""SELECT strftime('%Y-%m-%dT%H:%M:00+00:00', ts) AS bucket_ts,
+            f"""SELECT strftime('%Y-%m-%dT%H:{minute}:00+00:00', ts) AS bucket_ts,
                        profile_id, project_id, model, requested_model, eco_mode, speech_mode,
                        SUM(input_tokens)  AS input_tokens,
                        SUM(output_tokens) AS output_tokens,
@@ -471,26 +478,36 @@ def _aggregated_rows(cutoff_iso: str, exact_cutoff_iso: Optional[str] = None) ->
                  GROUP BY {_AGGREGATE_KEY}
                  ORDER BY bucket_ts""", params)
     ]
+    # The clock may have run differently back then: Lord Howe Island is whole
+    # hours from UTC in summer only.
+    if hourly and not all(map(_whole_hours_from_utc, {row.timestamp for row in folded})):
+        return _aggregated_rows(cutoff_iso, exact_cutoff_iso)
+    return folded
 
 
 def aggregated_since(range_key: str) -> list[UsageEvent]:
-    """The events of `range_key`, folded in SQL into one row per minute per
-    breakdown key — what every chart and breakdown on the Statistics and
-    overview pages is built from.
+    """The events of `range_key`, folded in SQL into one row per minute (per
+    hour from a week up) per breakdown key — what every chart and breakdown on
+    the Statistics and overview pages is built from.
 
     The reporting endpoints run a dozen passes over this list, and the
     overview polls one of them every few seconds. Read as raw events, that
     cost grows with the user's whole history: a busy day writes six figures of
     rows, and a week of them made the summary take seconds. Folding first
-    bounds the list by TIME (minutes in the range x distinct keys) instead,
+    bounds the list by TIME (buckets in the range x distinct keys) instead,
     and every helper reports the same numbers either way — `merged_requests`
     is what carries the request counts through.
     """
     delta = _RANGE_TIMEDELTA.get(range_key)
+    now = datetime.now(timezone.utc)
+    # Not for the short ranges: the oldest bar of their hourly chart begins
+    # inside an hour, at the exact cutoff.
+    hourly = range_key not in ("1h", "1d") and _whole_hours_from_utc(now.isoformat())
     if delta is None:
-        return _aggregated_rows("")
-    exact = datetime.now(timezone.utc) - delta
-    return _aggregated_rows((exact - _RANGE_PREFILTER_MARGIN).isoformat(), exact.isoformat())
+        return _aggregated_rows("", hourly=hourly)
+    exact = now - delta
+    return _aggregated_rows((exact - _RANGE_PREFILTER_MARGIN).isoformat(), exact.isoformat(),
+                            hourly=hourly)
 
 
 def aggregated_in_last_days(days: int) -> list[UsageEvent]:

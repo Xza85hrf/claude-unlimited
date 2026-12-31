@@ -244,6 +244,15 @@ async function setLanguage(code, { persist } = { persist: true }) {
   // never touches it — re-derive it here.
   updateCodexModelHelp('f');
   updateCodexModelHelp('pd');
+  // So are the filter buttons of Activity, drawn only when the page is opened.
+  renderActivityFilters();
+  // Statistics is drawn again only when its figures change, and the language
+  // is none of them: have the next poll tick read and draw it.
+  _statsFingerprint = null;
+  _statsLastPoll = 0;
+  // Two lines of Settings are built in JS as well: the language is chosen on that page.
+  renderDaemonServiceStatus();
+  if (_context1mPreview) renderContext1mVerdict(_context1mPreview);
   // Keep the Settings-page language select and the compact rail one in sync
   // no matter which one triggered the change.
   [document.getElementById('languageSelect'), document.getElementById('railLangSelect')].forEach((el) => {
@@ -3644,7 +3653,10 @@ async function refreshCodexCreditsVisibility(opts = {}) {
 // What a session launched right now would actually get, and why. The decision
 // is made inside `cu code` in another process; the daemon runs the same pure
 // function over the same pool so this can be answered without launching.
+let _context1mPreview = null;
+
 function renderContext1mVerdict(preview) {
+  _context1mPreview = preview;
   const el = document.getElementById('context1mVerdict');
   if (!el) return;
   if (!preview) { el.style.display = 'none'; return; }
@@ -3746,20 +3758,29 @@ async function toggleDistributeDefault() {
   }
 }
 
+let _lastService = null;
+
 async function loadDaemonServiceStatus() {
   const toggle = document.getElementById('autostartToggle');
-  const sub = document.getElementById('daemonStatusSub');
   try {
-    const s = await api('/api/service');
-    setToggleState(toggle, s.installed);
-    const uptime = _lastStatus ? formatDuration(_lastStatus.uptime_seconds) : '';
-    const host = window.location.host || 'claude.unlimited:4317';
-    let statusText = `up ${uptime} · listening on ${host}`;
-    if (s.installed) statusText += s.running ? ' · installed (auto-start on login)' : ' · installed but not running';
-    if (sub) sub.textContent = statusText;
+    _lastService = await api('/api/service');
+    setToggleState(toggle, _lastService.installed);
   } catch (e) {
-    if (sub) sub.textContent = '';
+    _lastService = null;
   }
+  renderDaemonServiceStatus();
+}
+
+function renderDaemonServiceStatus() {
+  const sub = document.getElementById('daemonStatusSub');
+  if (!sub) return;
+  const s = _lastService;
+  if (!s) { sub.textContent = ''; return; }
+  const uptime = _lastStatus ? formatDuration(_lastStatus.uptime_seconds) : '';
+  const host = window.location.host || 'claude.unlimited:4317';
+  let statusText = t('settings.daemon.status_line').replace('{uptime}', uptime).replace('{host}', host);
+  if (s.installed) statusText += ' · ' + t(s.running ? 'settings.daemon.status_installed' : 'settings.daemon.status_not_running');
+  sub.textContent = statusText;
 }
 
 function toggleAutostart() {

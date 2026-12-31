@@ -1,3 +1,4 @@
+import errno
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -134,6 +135,24 @@ def test_reusing_a_token_restarts_its_expiry_clock():
     data[token]["created_at"] = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
     session_tokens._save(data)
     assert session_tokens.resolve(token) == "prof-a"
+
+
+@pytest.mark.parametrize("make, grant", [
+    (lambda: session_tokens.get_or_create("prof-a"), session_tokens.SessionGrant(forced_profile_id="prof-a")),
+    (session_tokens.get_or_create_distribute, session_tokens.SessionGrant(distribute=True)),
+])
+def test_a_token_still_grants_when_its_last_use_cannot_be_saved(monkeypatch, make, grant):
+    token = make()
+    _age(token, 1)
+
+    def full(self, text):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as disk:
+        disk.setattr(type(session_tokens.SESSION_TOKENS_FILE), "write_text", full)
+        assert session_tokens.resolve_grant(token) == grant
+    session_tokens.resolve_grant(token)   # room again: the clock restarts
+    assert "last_used_at" in session_tokens._load()[token]
 
 
 def test_a_recently_used_token_is_not_rewritten_on_every_request():

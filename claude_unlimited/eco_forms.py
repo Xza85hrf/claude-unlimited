@@ -36,6 +36,7 @@ CURRENT = max(FORMS)
 RAW = "raw"
 _BEGUN = "begun"       # the line that names the mode the file was begun under
 _KEEP = 300_000        # lines, the newest: 7 MB on disk
+_SPARE = 30_000        # so many more before a running daemon trims: it writes the whole file anew
 _UNTOUCHED = 100_000
 
 _lock = threading.Lock()
@@ -60,6 +61,18 @@ def _rows(forms: dict[str, str]) -> str:
     return "".join(f"{key} {form}\n" for key, form in forms.items())
 
 
+def _newest(kept: dict[str, str]) -> dict[str, str]:
+    begun = {key: kept[key] for key in (_BEGUN,) if key in kept}
+    return {**begun, **dict(list(kept.items())[-_KEEP:])}
+
+
+def _write(target: Path, kept: dict[str, str]) -> None:
+    tmp = target.with_suffix(".txt.tmp")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="ascii") as fh:
+        fh.write(_rows(kept))
+    tmp.replace(target)
+
+
 def _load(target: Path) -> dict[str, str]:
     kept: dict[str, str] = {}
     try:
@@ -70,12 +83,8 @@ def _load(target: Path) -> dict[str, str]:
                     kept[key] = sys.intern(form)   # any other line is a write cut short
         _unread.discard(target)
         if len(kept) > _KEEP:
-            begun = {key: kept[key] for key in (_BEGUN,) if key in kept}
-            kept = {**begun, **dict(list(kept.items())[-_KEEP:])}
-            tmp = target.with_suffix(".txt.tmp")
-            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="ascii") as fh:
-                fh.write(_rows(kept))
-            tmp.replace(target)
+            kept = _newest(kept)
+            _write(target, kept)
     except FileNotFoundError:
         _unread.discard(target)
     except OSError:
@@ -95,6 +104,19 @@ def _save(target: Path) -> None:
     except OSError:
         return   # with the next choice again; until then this process remembers it
     _unsaved[target] = {}
+
+
+def _trim(target: Path) -> None:
+    """_load trims, so a start always did. A daemon that runs for months gets
+    here instead."""
+    if len(_kept[target]) <= _KEEP + _SPARE or _unsaved.get(target):
+        return
+    newest = _newest(_kept[target])
+    try:
+        _write(target, newest)
+    except OSError:
+        return   # with a later choice again; until then all of them stay in memory
+    _kept[target] = newest
 
 
 def _file(target: Path, tier: str) -> dict[str, str]:
@@ -138,6 +160,7 @@ def form_of(key: str, gone_past: bool, tier: str) -> str:
             form = _name(1, kept[_BEGUN]) if gone_past and target not in _unread else _name(CURRENT, tier)
             kept[key] = _unsaved.setdefault(target, {})[key] = form
         _save(target)
+        _trim(target)
         return form
 
 

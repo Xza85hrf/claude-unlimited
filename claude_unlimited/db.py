@@ -70,21 +70,22 @@ DB_BASENAME = "claude_unlimited.db"
 SCHEMA_VERSION = 5
 BUSY_TIMEOUT_MS = 5000
 
-# The one connection, and the path it was opened for. Guarded by _open_lock.
+# The one connection, and the path it was opened for. Changed under _use_lock.
 _entry: Optional[tuple] = None
-# Opening and migrating are serialized: the daemon starts several threads at
-# once, and on a brand-new database they would otherwise all run the first
-# migration concurrently — one wins, the rest hit "table already exists".
-_open_lock = threading.RLock()
-# Held around every WRITE (and open), because the one write connection is
-# shared. Reads take a pooled read-only handle instead and never touch it.
+# Held around every WRITE, because the one write connection is shared, and
+# around opening and closing it: closed under a running statement, it can take
+# the whole process down. The daemon starts several threads at once, and on a
+# brand-new database they would otherwise all run the first migration at once —
+# one wins, the rest hit "table already exists". Reads take a pooled read-only
+# handle instead and only wait here for the store to open.
 _use_lock = threading.RLock()
 # Degraded state is per database FILE, not per process. A poisoned file in one
 # APP_DIR must not disable a perfectly good store in another (the test suite
 # swaps APP_DIR constantly, and a global flag made one bad file disable the
-# rest of the run).
+# rest of the run). No lock of its own: each use is one step on the dict, and
+# the collector can end a dropped answer in the middle of one, which then opens
+# the store on this same thread.
 _degraded: dict = {}      # path -> (reason, monotonic time)
-_degraded_lock = threading.Lock()
 # A degraded file is opened again after this long, not only by a restart: what
 # failed may have been a disk that was full for a minute.
 DEGRADED_RETRY_SECONDS = 60
@@ -111,25 +112,21 @@ def path() -> Path:
 
 def available() -> bool:
     """Whether the CURRENT `config.APP_DIR`'s database is usable."""
-    with _degraded_lock:
-        return path() not in _degraded
+    return path() not in _degraded
 
 
 def degraded_reason() -> Optional[str]:
     """Why this database is unusable, for the Dashboard to show, or None."""
-    with _degraded_lock:
-        held = _degraded.get(path())
+    held = _degraded.get(path())
     return held[0] if held else None
 
 
 def _degrade(target, exc: BaseException) -> None:
-    with _degraded_lock:
-        _degraded[target] = (f"{type(exc).__name__}: {exc}"[:200], monotonic())
+    _degraded[target] = (f"{type(exc).__name__}: {exc}"[:200], monotonic())
 
 
 def _clear_degraded() -> None:
-    with _degraded_lock:
-        _degraded.pop(path(), None)
+    _degraded.pop(path(), None)
 
 
 # ---- migrations (forward-only; append, never edit a shipped one) ----------
@@ -221,7 +218,7 @@ _MIGRATIONS = [_migrate_to_1, _migrate_to_2, _migrate_to_3, _migrate_to_4,
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Caller holds `_open_lock`. The version is re-read here rather than
+    """Caller holds `_use_lock`. The version is re-read here rather than
     passed in, so a thread that waited on the lock sees what the winner did."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > SCHEMA_VERSION:
@@ -245,7 +242,11 @@ def connect() -> Optional[sqlite3.Connection]:
     """
     global _entry
     target = path()
-    with _open_lock:
+    # No lock for a store that is open: a read must not wait for a write.
+    cached = _entry
+    if cached is not None and cached[0] == target:
+        return cached[1]
+    with _use_lock:
         cached = _entry
         if cached is not None and cached[0] == target:
             return cached[1]
@@ -254,8 +255,7 @@ def connect() -> Optional[sqlite3.Connection]:
             # handle rather than leaving it open on the previous file.
             _close_entry(cached[1])
             _entry = None
-        with _degraded_lock:
-            held = _degraded.get(target)
+        held = _degraded.get(target)
         if held is not None and monotonic() - held[1] < DEGRADED_RETRY_SECONDS:
             return None
         conn = None
@@ -528,7 +528,7 @@ def close_this_thread() -> None:
         if _pool is not None:
             _pool.close()
             _pool = None
-    with _open_lock:
+    with _use_lock:
         if _entry is not None:
             _close_entry(_entry[1])
             _entry = None

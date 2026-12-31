@@ -1,6 +1,7 @@
 import pytest
 
 import claude_unlimited.activity as activity
+import claude_unlimited.config as config
 import claude_unlimited.profiles as profiles
 
 
@@ -77,6 +78,9 @@ def test_create_oauth_profile_without_account_uuid_is_rejected(fake_store):
     "http://mac-mini.local:8000",        # an mDNS name
     "http://my-nas.lan:8080",
     "http://gateway.example.com",        # any host: plain http is the user's call
+    "http://model_server:65535",         # an underscore is common on a LAN
+    "http://b\u00fccher.example",          # not ASCII
+    "http://mac-mini.local.",            # an absolute name
 ])
 def test_an_api_profile_accepts_plain_http_to_any_address(fake_store, url):
     p = profiles.create_profile(name=f"Http {url}", kind="api",
@@ -87,6 +91,11 @@ def test_an_api_profile_accepts_plain_http_to_any_address(fake_store, url):
 @pytest.mark.parametrize("url", [
     "ftp://192.168.1.5",               # not http at all
     "http://",                         # no host
+    "http://box..lan:8000",            # a dot too many
+    "https://.example.com",
+    "http://box.lan:80800",            # no such port
+    "http://box.lan:80a",
+    "http://[::1:8000",                # the bracket is not closed
 ])
 def test_a_malformed_base_url_is_still_refused(fake_store, url):
     with pytest.raises(profiles.ValidationError):
@@ -101,6 +110,22 @@ def test_a_codex_profile_never_accepts_plain_http(url):
         profiles._validate_base_url(url, "codex")
     profiles._validate_base_url(url, "api")
     profiles._validate_base_url("https://my-gateway.example.com/v1", "codex")
+
+
+def test_a_mistyped_base_url_is_refused_on_an_edit_and_says_what_is_wrong(fake_store):
+    p = profiles.create_profile(name="Local", kind="api", credential="sk-ant-12345678",
+                                base_url="http://box.lan:8000")
+    with pytest.raises(profiles.ValidationError, match="host name or a port"):
+        profiles.update_profile(p.id, base_url="http://box..lan:8000")
+    assert profiles.list_profiles()[0].base_url == "http://box.lan:8000"
+
+
+def test_an_account_saved_with_a_bad_base_url_can_still_be_switched_off(fake_store):
+    p = profiles.create_profile(name="Local", kind="api", credential="sk-ant-12345678",
+                                base_url="http://box.lan:8000")
+    from dataclasses import replace
+    config.save_pool(config.Pool(profiles=[replace(p, base_url="http://box..lan:8000")]))
+    assert profiles.update_profile(p.id, enabled=False).enabled is False
 
 
 def test_create_api_profile_accepts_https_base_url(fake_store):

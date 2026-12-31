@@ -182,6 +182,12 @@ def _sanitize_schema(schema) -> Optional[dict]:
         else:
             out[key] = value
 
+    # Google knows no `const`, and lists `enum` for strings only
+    # (https://aistudio.google.com/api-reference/generate-content, Schema).
+    const = schema.get("const")
+    if isinstance(const, str) and const and out.get("type", "string") == "string":
+        out.update(type="string", enum=[const])
+
     if "required" in out and "properties" in out:
         valid_req = [r for r in out["required"] if r in out["properties"]]
         if valid_req:

@@ -26,7 +26,15 @@ def validate(url: str, *, allow_http: bool = True) -> None:
     """Raises InvalidUpstreamURL unless `url` is a usable upstream.
 
     `allow_http` is True for an API profile only."""
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+        # As opening a connection does: `box..lan` or a port of 99999 fails
+        # there, before anything is sent.
+        (parsed.hostname or "").encode("idna")
+        parsed.port
+    except ValueError as exc:   # UnicodeError is one
+        raise InvalidUpstreamURL(
+            "base_url has a host name or a port that cannot be used. Check it for a typing error.") from exc
     if parsed.scheme not in ("https", "http") or not parsed.hostname or " " in url:
         raise InvalidUpstreamURL(
             "base_url must be an http:// or https:// URL, e.g. https://api.anthropic.com.")

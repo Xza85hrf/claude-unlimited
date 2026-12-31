@@ -5,6 +5,7 @@ import urllib.request
 
 import pytest
 
+import claude_unlimited.config as config
 import claude_unlimited.daemon as daemon
 import claude_unlimited.profiles as profile_repo
 
@@ -81,6 +82,33 @@ def test_patch_settings_rejects_invalid_update_mode(running_server):
     status, body = _request(f"{base}/api/settings", "PATCH", {"update_mode": "yolo"},
                              headers={"X-CSRF-Token": token})
     assert status == 400
+
+
+@pytest.mark.parametrize("method, path", [
+    ("PATCH", "/api/settings"),
+    ("PATCH", "/api/profiles/a"),
+    ("POST", "/api/profiles"),
+    ("POST", "/api/profiles/a/credential"),
+    ("POST", "/api/service/install"),
+    ("POST", "/api/update/install"),
+    ("POST", "/api/export"),
+    ("POST", "/api/import/preview"),
+    ("POST", "/api/import/apply"),
+])
+@pytest.mark.parametrize("body", [["a"], "a"], ids=["list", "text"])
+def test_a_body_that_is_not_an_object_gets_a_400(running_server, method, path, body):
+    base, token, _ = running_server
+    config.save_pool(config.Pool(profiles=[config.Profile(id="a", name="A", kind="oauth")]))
+    status, answer = _request(base + path, method, body, headers={"X-CSRF-Token": token})
+    assert (status, answer["message"]) == (400, "The request body must be a JSON object.")
+
+
+def test_an_update_request_that_cannot_be_read_gets_a_400(running_server):
+    base, token, _ = running_server
+    req = urllib.request.Request(f"{base}/api/update/install", data=b"{bad", method="POST", headers={"X-CSRF-Token": token})
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(req, timeout=10)
+    assert refused.value.code == 400
 
 
 @pytest.mark.parametrize("padding,expected", [(0, 200), (1_000_000, 400)], ids=["read", "over-the-limit"])

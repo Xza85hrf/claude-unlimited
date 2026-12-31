@@ -17,6 +17,7 @@ def _has(css, selector, declaration):
 
 def test_a_long_line_does_not_widen_the_page():
     assert _has(BEFORE, ".main", "min-width: 0")
+    assert _has(BEFORE, ".row-name-text", "overflow-wrap: anywhere")   # nor lie over the next column
     assert _has(BEFORE, ".col-activity .usage-grid", "minmax(0, 1fr)")
     assert 'class="col-activity" style="flex:1 1 320px;min-width:min(280px, 100%);"' in PAGE
 
@@ -29,11 +30,13 @@ def test_the_profile_table_scrolls_inside_its_card():
 
 
 @pytest.mark.parametrize("selector", [".table-head", ".table .row"])
-def test_the_profile_table_scrolls_on_a_phone_only(selector):
-    # A window of 641 px leaves the card 499; one of 762 has room for the usual columns.
-    wide, narrow = BEFORE.split("@media (max-width: 761px) {", 1)
-    assert _has(narrow, selector, "min-width: 499px")
+def test_the_profile_table_scrolls_where_its_columns_do_not_fit(selector):
+    # The "Forced in subagents" badge needs 600 px; a window of 1024 has room for the usual columns.
+    wide, narrow = BEFORE.split("@media (max-width: 1023px) {", 1)
+    assert _has(narrow, selector, "min-width: 600px")
     assert not _has(wide, selector, "min-width")
+    # A badge breaks between its words, never inside one.
+    assert ".table .used-now-pill, .table .subagent-tag { white-space: normal; overflow-wrap: normal; }" in narrow
 
 
 def test_two_choices_side_by_side_in_a_dialog_wrap():

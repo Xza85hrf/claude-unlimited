@@ -106,7 +106,9 @@ kind is not verified on the others — this is the project's most repeated defec
   display cache: rotation state itself deliberately does not persist. The live branch pins
   do, so a running conversation keeps its account.
 - `usage_history.py` / `pricing.py` — per-request tokens, estimated cost, and the routing
-  decision that picked the account.
+  decision that picked the account. The reports read requests folded in SQL: by the
+  hour from a week up, by the minute for shorter ranges and where local time is not whole
+  hours from UTC.
 - `activity.py` — the append-only event log behind the Activity page.
 - `process_lock.py` — the lock behind `config.CONFIG_LOCK`, held on a file because the daemon
   and `add-account` / `reauth` are separate processes that write the same config.json.

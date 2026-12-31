@@ -156,7 +156,10 @@ def resolve_grant(token: str) -> SessionGrant:
         # Presenting the token keeps it alive, so a session that is in use
         # never expires; only abandoned ones do.
         if _touch(data, token, now):
-            _save(data)
+            try:
+                _save(data)
+            except OSError:
+                pass  # a full disk: the token is still good, and the next request tries again
             entry = data[token]
     profile_id = entry.get("profile_id")
     if profile_id:

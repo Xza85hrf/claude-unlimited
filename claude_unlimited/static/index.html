@@ -885,12 +885,13 @@
          padding: 14px 18px; border-bottom: 1px solid var(--border-soft); animation: fade-up 350ms ease-out both;
          box-shadow: inset 3px 0 0 transparent; transition: box-shadow 250ms ease; }
   .row.has-tag { box-shadow: inset 3px 0 0 var(--tag-color); }
-  /* The card is narrower than the columns need here. Below 499px the tighter ones
-     run into each other as well, so the table scrolls inside its card. */
-  @media (max-width: 761px) {
-    .table-head, .table .row { min-width: 499px; gap: 8px; padding-left: 10px; padding-right: 10px; overflow-wrap: anywhere;
+  /* The card is narrower than the columns need here. Below 600px the tighter ones
+     run into each other as well when a Profile has badges, so the table scrolls
+     inside its card. */
+  @media (max-width: 1023px) {
+    .table-head, .table .row { min-width: 600px; gap: 8px; padding-left: 10px; padding-right: 10px; overflow-wrap: anywhere;
                                grid-template-columns: 24px 1.8fr 1.1fr 1.1fr 92px 64px 64px; }
-    .table .used-now-pill { white-space: normal; }
+    .table .used-now-pill, .table .subagent-tag { white-space: normal; overflow-wrap: normal; }
   }
   .row:last-child { border-bottom: none; }
   .row.dim { opacity: 0.55; }
@@ -899,7 +900,7 @@
   .drag-handle { color: var(--text-faint); cursor: grab; display: flex; align-items: center; }
   .drag-handle svg { width: 14px; height: 14px; }
   .row-name-cell { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .row-name-text { min-width: 0; }
+  .row-name-text { min-width: 0; overflow-wrap: anywhere; }
   .used-now-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 9px; font-weight: 700;
                     text-transform: uppercase; letter-spacing: .02em; color: var(--good); background: var(--good-soft);
                     padding: 3px 8px 3px 7px; border-radius: 20px; margin-left: 6px; white-space: nowrap; }

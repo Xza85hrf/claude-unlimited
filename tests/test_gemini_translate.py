@@ -433,6 +433,31 @@ def test_an_unresolvable_ref_is_dropped_rather_than_left_dangling():
     assert set(out["properties"]) == {"a"}
 
 
+def test_a_text_constant_becomes_the_only_value_of_an_enum():
+    out = gemini_translate._sanitize_schema({
+        "type": "object",
+        "properties": {
+            "kind": {"const": "file", "description": "What it is"},
+            "mode": {"anyOf": [{"type": "string", "const": "read"}, {"type": "string", "const": "write"}]},
+        },
+    })
+    assert out["properties"] == {
+        "kind": {"type": "string", "enum": ["file"], "description": "What it is"},
+        "mode": {"anyOf": [{"type": "string", "enum": ["read"]}, {"type": "string", "enum": ["write"]}]},
+    }
+
+
+def test_a_constant_that_gemini_has_no_enum_for_is_left_out():
+    # An enum holds texts there; an empty text stays out as before.
+    out = gemini_translate._sanitize_schema({
+        "type": "object",
+        "properties": {"version": {"type": "integer", "const": 2}, "suffix": {"type": "string", "const": ""},
+                       "odd": {"type": "integer", "const": "2"}, "bare": {"const": 2}},
+    })
+    assert out["properties"] == {"version": {"type": "integer"}, "suffix": {"type": "string"},
+                                 "odd": {"type": "integer"}, "bare": {}}
+
+
 def test_missing_thought_signature_falls_back_to_skip_validator_on_first_call_only():
     # Continuing a tool loop after rotating from Claude/Codex or after a daemon
     # restart leaves no stored Gemini thoughtSignature in memory.

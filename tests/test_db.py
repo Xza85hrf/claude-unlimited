@@ -1,8 +1,12 @@
 """The SQLite store: migrations, isolation, threading, and degraded mode."""
 
+import os
 import sqlite3
+import subprocess
+import sys
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -53,6 +57,8 @@ def test_each_app_dir_gets_its_own_database(env, monkeypatch, tmp_path):
     # test fixture does) must not keep reading the previous database.
     assert db.query("SELECT * FROM activity_event") == []
     assert db.path().parent == other
+    db.execute("INSERT INTO activity_event (ts, category, text) VALUES (?, ?, ?)", ("t", "config", "second"))
+    assert [r["text"] for r in db.query("SELECT text FROM activity_event")] == ["second"]
 
 
 def test_writes_and_reads_round_trip(env):
@@ -115,6 +121,88 @@ def test_closing_truncates_the_write_ahead_log(env):
     # Gone, or truncated to nothing: either way the next open has no log to
     # rebuild an index over.
     assert not wal.exists() or wal.stat().st_size == 0
+
+
+def test_closing_waits_for_a_write_that_is_running(env):
+    """At a stop, an answer that was cut off can still be writing its usage row."""
+    conn = db.connect()
+    closer = threading.Thread(target=db.close_this_thread)
+    with db._use_lock:   # as a write holds it
+        closer.start()
+        closer.join(0.3)
+        conn.execute("SELECT 1")   # raises on a closed connection
+    closer.join(10)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+
+
+def test_a_thread_that_opens_the_store_can_also_write(env, monkeypatch):
+    """The collector ends a dropped answer on whatever thread it interrupts,
+    and that answer records its usage. With the store opened under a lock of
+    its own, a write in another thread held the one and waited for the other."""
+    opening, writing = threading.Event(), threading.Event()
+    can_write = []
+
+    def interrupted():
+        opening.set()
+        writing.wait(0.3)
+        can_write.append(db._use_lock.acquire(timeout=1))
+        if can_write[0]:
+            db._use_lock.release()
+
+    def write():
+        opening.wait(10)
+        with db._use_lock:
+            writing.set()
+            db.connect()
+
+    monkeypatch.setattr("claude_unlimited.config.ensure_app_dir", interrupted)
+    writer = threading.Thread(target=write)
+    writer.start()
+    assert db.query("SELECT * FROM usage_event") == []
+    writer.join(10)
+    assert can_write == [True]
+
+
+def test_an_answer_dropped_while_the_store_opens_records_its_usage(tmp_path):
+    """In a process of its own: a thread that waits for itself would take the
+    whole run with it."""
+    script = """if True:
+        import pathlib, sys
+        from claude_unlimited import config, db
+        config.APP_DIR = pathlib.Path(sys.argv[1])
+
+        def answer():
+            try:
+                yield
+            finally:
+                db.write_or_keep("INSERT INTO usage_event (ts, profile_id) VALUES (?, ?)", ("t", "p"))
+
+        class Interrupted(dict):
+            def get(self, *args):
+                while open_answers:
+                    open_answers.pop()   # the last reference, so its finally runs here
+                return super().get(*args)
+
+        open_answers = [answer()]
+        next(open_answers[0])
+        db._degraded = Interrupted()
+        db.connect()
+        print(len(db.query("SELECT * FROM usage_event")), db.unsaved_rows())
+    """
+    run = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=30,
+                         env={**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)})
+    assert run.stdout.strip() == "1 {'waiting': 0, 'dropped': 0}", run.stderr
+
+
+def test_a_read_of_an_open_store_does_not_wait_for_a_write(env):
+    db.connect()
+    rows = []
+    reader = threading.Thread(target=lambda: rows.append(db.query("SELECT 1 AS one")[0]["one"]))
+    with db._use_lock:
+        reader.start()
+        reader.join(10)
+        assert rows == [1]
 
 
 def test_an_unusable_database_degrades_instead_of_raising(env):

@@ -38,9 +38,6 @@ def fresh(monkeypatch):
 @pytest.fixture
 def port():
     server = daemon.make_server(host="127.0.0.1", port=0)
-    # A refusal is counted after its answer. server_close() waits for those
-    # threads now, or one of them would count in the next test.
-    server.daemon_threads = False
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     yield server.server_address[1]

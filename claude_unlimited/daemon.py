@@ -888,7 +888,10 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return {}
         if length > max_bytes:
             raise ValueError("request body too large")
-        return json.loads(raw.decode("utf-8"))
+        body = json.loads(raw.decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError("The request body must be a JSON object.")
+        return body
 
     def _read_body(self, max_bytes: int) -> tuple[bytes, int]:
         """The request body and its size, sent with a Content-Length or in
@@ -1710,7 +1713,11 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             # An explicit click may override the idle guard: the person
             # pressing it can see their own sessions, and is choosing to
             # accept the restart.
-            force = bool((self._read_json_body() or {}).get("force"))
+            try:
+                force = bool(self._read_json_body().get("force"))
+            except ValueError as exc:
+                self._send_json(400, {"error": "bad_request", "message": str(exc)})
+                return
             if not force and not _gateway.is_idle(_UPDATE_IDLE_REQUIRED_SECONDS):
                 self._send_json(409, {
                     "error": "sessions_active",
@@ -2243,7 +2250,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             try:
                 body = self._read_json_body()
-                if isinstance(body, dict) and body.get("only_my_user") is True and self._reject_lock_out():
+                if body.get("only_my_user") is True and self._reject_lock_out():
                     return
                 s = update_settings(**body)
                 if "model_parity" in body or "grok_model_parity" in body or "gemini_model_parity" in body:

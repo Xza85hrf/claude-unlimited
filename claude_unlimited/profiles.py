@@ -650,7 +650,10 @@ def update_profile(profile_id: str, **changes) -> Profile:
                 "add a new Profile for the other sign-in method.")
 
         updated = replace(existing, **changes)
-        _validate(updated.name, updated.kind, updated.base_url, updated.auth_mode, updated.tag_color)
+        # Only an address that changes is checked: an account saved with a bad
+        # one can still be switched off.
+        new_base_url = updated.base_url if updated.base_url != existing.base_url else None
+        _validate(updated.name, updated.kind, new_base_url, updated.auth_mode, updated.tag_color)
         _validate_effort_for_kind(updated.kind, updated.codex_reasoning_effort)
         _validate_server_limits(updated)
         _validate_health_url(updated)

@@ -36,7 +36,7 @@ from typing import Callable, Iterator, Optional
 from urllib.parse import urlparse
 
 from . import activity, codex_cli, db, eco, eco_forms, grok_cli, grok_observation, refresh_backoff, responses_backend, gpt_windows, media_budget, speech, connectors, notifications, oauth_credential, oauth_login, openai_bridge, openai_credential, openai_models, openai_observation, openai_translate, project_attribution, project_usage, runtime_state, secret_store, unsaved_credentials, usage_history, usage_probe, usage_tracking
-from . import credential_text
+from . import credential_text, net_scope
 from . import profiles as profile_repo
 from .config import Pool, Profile, load_pool
 from .observation import AuthInvalid, BudgetUnavailable, ModelWindow, ProviderUnavailable, QuotaExhausted, ShortRateLimit, Unknown, UsageSnapshot, classify
@@ -1714,6 +1714,21 @@ class Gateway:
                     else pool.settings.model_parity)
                 if listing is not None:
                     return self._models_listing_response(profile, path, listing)
+
+            if profile.base_url and _bills_per_token(profile):   # a subscription has no use for one
+                try:
+                    net_scope.validate(profile.base_url.lstrip(" "))   # urlsplit drops a leading space too
+                except net_scope.InvalidUpstreamURL as exc:
+                    # Edited into the config by hand, or saved by a version
+                    # that let it through. No connection can be opened to it:
+                    # an upstream out of reach, so the next Profile serves.
+                    with self._lock:
+                        self._observe_network_failure(profile.id)
+                    activity.record("error", f"{profile.name} — could not reach upstream", meta=str(exc))
+                    if forced_profile_id is not None:
+                        return GatewayResult(status=503, headers={}, body_chunks=None, profile_id=None,
+                                              error="upstream_unreachable")
+                    continue
 
             try:
                 credential = credential_text.checked(secret_store.get_token(profile.id))

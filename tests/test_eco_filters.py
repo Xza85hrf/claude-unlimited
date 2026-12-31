@@ -398,6 +398,60 @@ def test_a_cut_write_costs_only_its_own_line_and_an_old_file_is_trimmed(restart,
     assert forms.path().read_text() == f"begun light\n{five} 2-light\n{three} 1-light\n"
 
 
+def _keys(*numbers):
+    return [f"{n:016x}" for n in numbers]
+
+
+def test_a_running_daemon_trims_too(restart, monkeypatch):
+    monkeypatch.setattr(forms, "_KEEP", 5)
+    monkeypatch.setattr(forms, "_SPARE", 3)
+    longest = 0
+    for key in _keys(*range(1, 31)):
+        assert forms.form_of(key, False, "aggressive") == "2-aggressive"
+        longest = max(longest, len(forms._kept[forms.path()]), len(forms.path().read_text().split("\n")) // 2)
+    assert longest <= 5 + 3 + 1
+    lines = forms.path().read_text().split()
+    assert lines[:2] == ["begun", "aggressive"] and lines[-2:] == _keys(30) + ["2-aggressive"]
+    # the newest keep their form, whatever is set now, for this process and for the next one
+    for _ in range(2):
+        assert [forms.form_of(key, True, "off") for key in _keys(*range(26, 31))] == ["2-aggressive"] * 5
+        restart()
+
+
+def test_a_file_that_cannot_be_trimmed_costs_no_form(restart, monkeypatch):
+    monkeypatch.setattr(forms, "_KEEP", 3)
+    monkeypatch.setattr(forms, "_SPARE", 2)
+    for key in _keys(*range(1, 5)):
+        forms.form_of(key, False, "light")
+    os_open, denied = forms.os.open, []
+
+    def refuse(file, *args, **kwargs):
+        if str(file).endswith(".tmp"):
+            denied.append(file)
+            raise PermissionError(13, "denied")
+        return os_open(file, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(forms.os, "open", refuse)
+        forms.form_of(_keys(5)[0], False, "light")
+        assert [forms.form_of(key, True, "off") for key in _keys(1, 2, 3, 4, 5)] == ["2-light"] * 5
+    assert denied
+    for _ in range(2):
+        assert [forms.form_of(key, True, "off") for key in _keys(3, 4, 5)] == ["2-light"] * 3
+        restart()
+
+
+def test_a_trim_needs_only_what_is_in_memory(restart, monkeypatch):
+    monkeypatch.setattr(forms, "_KEEP", 3)
+    monkeypatch.setattr(forms, "_SPARE", 2)
+    for key in _keys(*range(1, 5)):
+        forms.form_of(key, False, "light")
+    forms.path().unlink()
+    forms.form_of(_keys(5)[0], False, "light")
+    for _ in range(2):
+        assert [forms.form_of(key, True, "off") for key in _keys(3, 4, 5)] == ["2-light"] * 3
+        restart()
+
+
 def test_the_file_holds_no_text_and_is_the_users_own(restart):
     _send(START + _result(0, _mixed(0)))
     assert re.fullmatch(r"\s*begun light\s+[0-9a-f]{16} 2-light\s*", forms.path().read_text())
