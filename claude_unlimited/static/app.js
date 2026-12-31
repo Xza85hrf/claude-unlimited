@@ -1096,6 +1096,9 @@ function mountStatsChart(host, buckets, series, granularity) {
     : [{ kind: 'total', points: buckets.map((b) => b.cost_usd || 0) }];
 
   const data = [xs, ...lines.map((s) => s.points.map((v) => v || 0))];
+  // The panel is left as it is when its HTML is the same: the legend and the
+  // readout of the chart before are still in it.
+  host.replaceChildren();
   const tip = document.createElement('div');
   tip.className = 'stats-tip';
   host.appendChild(tip);

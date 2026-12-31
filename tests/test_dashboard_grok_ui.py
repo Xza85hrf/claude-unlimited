@@ -235,6 +235,10 @@ def test_the_line_under_a_cost_fits_every_period(rendered):
     assert "$7.00 estimated in this period" in rendered["periods"]["summary"]["late"]["text"]
 
 
+def test_a_chart_drawn_again_has_one_legend(rendered):
+    assert rendered["chart_drawn_twice"] == ["stats-tip", "stats-legend"]
+
+
 def test_every_grok_string_the_page_asks_for_exists_in_english():
     en = json.loads((PKG / "locales" / "en.json").read_text(encoding="utf-8"))
     page = (PKG / "static" / "app.js").read_text(encoding="utf-8") + (PKG / "static" / "index.html").read_text(encoding="utf-8")

@@ -388,6 +388,19 @@ const text = (html) => String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '
   out.stats_other_language = await nextTick();
   await run(`setLanguage('en', { persist: false })`);
   document.querySelector = querySelector;
+  // The same figures drawn twice into the same panel, with a chart library that draws nothing.
+  sandbox.window.uPlot = sandbox.uPlot = class {
+    over = { addEventListener() {}, removeEventListener() {} };
+    destroy() {}
+  };
+  sandbox.window.removeEventListener = () => {};
+  sandbox.getComputedStyle = () => ({ getPropertyValue: () => '' });
+  const chart = sandbox.chart = { ...makeEl('chart'), appendChild(el) { this.children.push(el); },
+                                  replaceChildren(...kids) { this.children = kids; } };
+  for (let i = 0; i < 2; i += 1) run(`statsDestroyPlot(); mountStatsChart(chart, [{ date: '2026-01-01', cost_usd: 1 }], [], 'day')`);
+  out.chart_drawn_twice = chart.children.map((el) => el.className);
+  run('statsDestroyPlot()');
+  delete sandbox.window.uPlot;
   // Two periods chosen quickly, the first one's answer last; then reads that fail.
   out.periods = {};
   for (const [page, load, range, body] of [
